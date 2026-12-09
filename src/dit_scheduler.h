@@ -28,6 +28,11 @@ typedef struct {
     uint8_t  *token_tags;    // [seq_len] 0=video, 1=text, 2=audio
     float    *rope_cos;      // [seq_len, 96]
     float    *rope_sin;      // [seq_len, 96]
+
+    // Keyframe conditioning rows (fl2va). They sit after the text rows: [video | audio | text | keyframes | pad].
+    uint32_t num_keyframes;       // 0, 1 or 2
+    uint32_t num_keyframe_rows;   // num_keyframes * H_patch * W_patch
+    uint32_t keyframe_row_start;  // num_video + num_audio + num_text
 } H3PackedLayout;
 
 // Dual-schedule sigma table (video_shift=12.0 or 6.0, audio_shift=3.0)
@@ -72,7 +77,23 @@ float h3_if_ab2_u_coeff(float u_k, float u_next, float u_prev, float shift);
 // Set `coarse_2x2 = 1` for Nyquist Spectral Pyramid Steps 1-2 (midpoint (t, h+0.5, w+0.5) coords!)
 void h3_layout_build(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
                      uint32_t num_audio, uint32_t num_text, int coarse_2x2);
+
+// Same layout with `num_keyframes` first/last-frame conditioning blocks appended after the text rows.
+//   anchor_is_last[i] = 0 anchors block i at the first frame, 1 at the last frame (MiniMax-H3 `fl2va` rotary anchors).
+//   keyframe_tag is the AdaLN slot those rows read (3 = the fourth slot, video weights at the keyframe timestep).
+// Keyframes are not supported on the coarse pyramid layout; pass num_keyframes = 0 there.
+#define H3_MAX_KEYFRAMES 2u
+void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
+                        uint32_t num_audio, uint32_t num_text, int coarse_2x2,
+                        uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag);
 void h3_layout_free(H3PackedLayout *L);
+
+// Pack keyframe conditioning latents into transformer rows, noised to the keyframe level:
+//   x = t_kf * latent + (1 - t_kf) * noise        (MiniMax-H3 holds its anchors at t = 0.999)
+//   latents, noise : [num_keyframes, 24, H_patch*2, W_patch*2] float32 (normalized VAE latents)
+//   rows_out       : [num_keyframes * H_patch * W_patch, 96] float32, raster (h, w) order per keyframe
+void h3_keyframe_pack_rows(const float *latents, const float *noise, float t_kf,
+                           uint32_t num_keyframes, uint32_t H_patch, uint32_t W_patch, float *rows_out);
 
 // Nyquist Spectral Pyramid: 2x2 spatial downsample (Step 1) and bilinear x0 lift + flow re-noise (Step 2->3)
 void h3_pyramid_downsample_2x2(const float *x_full, float *x_coarse,

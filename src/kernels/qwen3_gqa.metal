@@ -10,10 +10,11 @@ struct QwenNormParams {
 
 struct QwenRopeParams {
     uint  seq_len;
-    uint  num_q_heads;  // 64
-    uint  num_kv_heads; // 8
-    float eps;          // 1e-6
-    float rope_theta;   // 5000000.0
+    uint  num_q_heads;    // 64
+    uint  num_kv_heads;   // 8
+    float eps;            // 1e-6
+    float rope_theta;     // 5000000.0
+    uint  use_rope_table; // 0 = 1D RoPE, 1 = precomputed 3D interleaved mRoPE table [T, 64]
 };
 
 struct QwenAttnParams {
@@ -63,13 +64,15 @@ kernel void qwen3_rmsnorm(
 //    Dispatch: grid = (num_q_heads=64, seq_len, 1), threadgroup = (32, 1, 1)
 // ============================================================================
 kernel void qwen3_qk_norm_rope(
-    device half             *Q      [[buffer(0)]], // [T, 64, 128] in-place
-    device half             *K      [[buffer(1)]], // [T, 8,  128] in-place
-    device const half       *q_norm [[buffer(2)]], // [128]
-    device const half       *k_norm [[buffer(3)]], // [128]
-    constant QwenRopeParams &p      [[buffer(4)]],
-    uint2 tgid                      [[threadgroup_position_in_grid]],
-    uint  lane                      [[thread_index_in_simdgroup]])
+    device half             *Q        [[buffer(0)]], // [T, 64, 128] in-place
+    device half             *K        [[buffer(1)]], // [T, 8,  128] in-place
+    device const half       *q_norm   [[buffer(2)]], // [128]
+    device const half       *k_norm   [[buffer(3)]], // [128]
+    device const float      *rope_cos [[buffer(4)]], // [T, 64] (used when use_rope_table != 0)
+    device const float      *rope_sin [[buffer(5)]], // [T, 64] (used when use_rope_table != 0)
+    constant QwenRopeParams &p        [[buffer(6)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint  lane                        [[thread_index_in_simdgroup]])
 {
     const uint h = tgid.x;
     const uint s = tgid.y;
@@ -97,9 +100,15 @@ kernel void qwen3_qk_norm_rope(
         #pragma unroll
         for (uint pass = 0; pass < 2u; ++pass) {
             uint i = pass * 32u + lane; // 0..63
-            float inv_freq = 1.0f / pow(p.rope_theta, float(2u * i) / 128.0f);
-            float ang = float(s) * inv_freq;
-            float c = cos(ang), sn = sin(ang);
+            float c, sn;
+            if (p.use_rope_table != 0u) {
+                c  = rope_cos[s * 64u + i];
+                sn = rope_sin[s * 64u + i];
+            } else {
+                float inv_freq = 1.0f / pow(p.rope_theta, float(2u * i) / 128.0f);
+                float ang = float(s) * inv_freq;
+                c = cos(ang); sn = sin(ang);
+            }
             float a = buf[i], b = buf[i + 64u];
             qp[i]       = half(a * c - b * sn);
             qp[i + 64u] = half(b * c + a * sn);
@@ -124,9 +133,15 @@ kernel void qwen3_qk_norm_rope(
         #pragma unroll
         for (uint pass = 0; pass < 2u; ++pass) {
             uint i = pass * 32u + lane;
-            float inv_freq = 1.0f / pow(p.rope_theta, float(2u * i) / 128.0f);
-            float ang = float(s) * inv_freq;
-            float c = cos(ang), sn = sin(ang);
+            float c, sn;
+            if (p.use_rope_table != 0u) {
+                c  = rope_cos[s * 64u + i];
+                sn = rope_sin[s * 64u + i];
+            } else {
+                float inv_freq = 1.0f / pow(p.rope_theta, float(2u * i) / 128.0f);
+                float ang = float(s) * inv_freq;
+                c = cos(ang); sn = sin(ang);
+            }
             float a = buf[i], b = buf[i + 64u];
             kp[i]       = half(a * c - b * sn);
             kp[i + 64u] = half(b * c + a * sn);

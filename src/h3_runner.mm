@@ -196,7 +196,7 @@ static void run_token_refiner(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLComma
         [enc setBytes:&rp length:sizeof(rp) atIndex:10];
         [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, T_text, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        struct { uint32_t seq_len, heads, cubes, topk; float inv_sd, log_c; uint32_t pin_tok, h_off; } fp = { T_text, H3_NUM_HEADS, 64u, 0u, 1.0f / sqrtf(128.0f), 0.0f, 0u, 0u };
+        struct { uint32_t seq_len, heads, cubes, topk; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc; } fp = { T_text, H3_NUM_HEADS, 64u, 0u, 1.0f / sqrtf(128.0f), 0.0f, 0u, 0u, 1.0f / 64.0f };
         [enc setComputePipelineState:psoAttn];
         [enc setBuffer:bQhm offset:0 atIndex:0]; [enc setBuffer:bKhm offset:0 atIndex:1];
         [enc setBuffer:bVhm offset:0 atIndex:2]; [enc setBuffer:bQ offset:0 atIndex:3];
@@ -204,7 +204,7 @@ static void run_token_refiner(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLComma
         [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, (T_text + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
         encW4(enc, bQ, rb, L->off_to_out_w4, L->off_to_out_sc, bSub, H3_ATTN_INNER_DIM, H3_HIDDEN_SIZE);
-        struct { uint32_t seq_len, hidden_size; float sub_sc; } gp1 = { T_text, H3_HIDDEN_SIZE, 1.0f };
+        struct { uint32_t seq_len, hidden_size; float sub_sc; } gp1 = { T_text, H3_HIDDEN_SIZE, 64.0f };
         [enc setComputePipelineState:psoAdd];
         [enc setBuffer:bH offset:0 atIndex:0]; [enc setBuffer:bSub offset:0 atIndex:1];
         [enc setBuffer:bOneMod offset:0 atIndex:2]; [enc setBuffer:bIdxZero offset:0 atIndex:3];
@@ -259,6 +259,10 @@ static void print_usage(const char *prog) {
     printf("  --ode-beta <f>           IF-AB2-u 2nd-order ODE curvature weight (0=Euler, 0.35..1.0=AB2) [default: 0.0]\n");
     printf("  --knot-gamma <f>         Variational knot exponent (1.0=uniform, 1.35..1.5=variational) [default: 1.0]\n");
     printf("  --keep-audio             Pin init-audio at t=1.0 during hires video refinement\n");
+    printf("  --keyframes <path>       fl2va keyframe latents [K, 24, H_lat, W_lat] fp32, K = 1 or 2 (Mode A only)\n");
+    printf("  --keyframe-anchors <s>   first | last | first,last  [default: first, or first,last for K = 2]\n");
+    printf("  --keyframe-t <f>         Level the keyframe rows are held at [default: 0.999]\n");
+    printf("  --text-tags <path>       Optional [T_text] uint8 per-text-row AdaLN tag (1 = text, 0 = vision block)\n");
     printf("  --height <H> --width <W> --frames <F>  Canvas (multiple of 32) & frames (17n+5) [384x640, 124f]\n");
     printf("  --steps <N>              Denoising steps [default: 4; use 8 for v1.2_8step]\n");
     printf("  --shift-v <f> --shift-a <f>  Video/Audio flow shifts [6.0/3.0 for 4-step, 12.0/3.0 for 8-step]\n");
@@ -289,6 +293,11 @@ int main(int argc, const char **argv) {
         BOOL use_ane = YES;
 
         int debug_layers = 0;
+        // fl2va keyframes: conditioning rows that are fed every step and never updated
+        const char *kf_path = NULL;
+        const char *kf_anchors = NULL;
+        const char *text_tags_path = NULL;
+        float keyframe_t = 0.999f;
         int dense_attn = 0;
         uint32_t sparse_pct = 0u; // 0 = exact dense in Mode A; Mode B defaults to 50% Full-128d Audio-Exact Sparse!
         for (int i = 3; i < argc; ++i) {
@@ -314,6 +323,10 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--dense-attn") == 0)                    dense_attn  = 1;
             else if (strcmp(argv[i], "--no-ane") == 0)                        use_ane     = NO;
             else if (strcmp(argv[i], "--debug") == 0)                         debug_layers = 1;
+            else if (strcmp(argv[i], "--keyframes") == 0        && i + 1 < argc) kf_path        = argv[++i];
+            else if (strcmp(argv[i], "--keyframe-anchors") == 0 && i + 1 < argc) kf_anchors     = argv[++i];
+            else if (strcmp(argv[i], "--keyframe-t") == 0       && i + 1 < argc) keyframe_t     = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--text-tags") == 0        && i + 1 < argc) text_tags_path = argv[++i];
         }
 
         // 1. Open .h3m1 v2 container & load resident Globals (~173 MiB)
@@ -437,9 +450,70 @@ int main(int argc, const char **argv) {
         const uint32_t T_audio = (uint32_t)lrint(((double)num_frames / 24.0) * 40.0);
         const uint32_t N_audio = T_audio * 2u; // Stereo channel-major
 
+        const int adaptive_hires = (init_vid != NULL && bg_strength > 0.0f && bg_strength < denoise_strength);
+
+        // fl2va keyframes: normalized VAE latents of the first and/or last frame, [K, 24, H_lat, W_lat] fp32
+        uint32_t num_kf = 0u;
+        uint8_t kf_is_last[H3_MAX_KEYFRAMES] = { 0u, 0u };
+        float *kf_lat = NULL;
+        if (kf_path) {
+            if (mode_b) {
+                fprintf(stderr, "FATAL: --keyframes requires Mode A\n");
+                return 1;
+            }
+            const size_t per_kf_bytes = (size_t)24u * H_lat * W_lat * sizeof(float);
+            FILE *kff = fopen(kf_path, "rb");
+            if (!kff) { fprintf(stderr, "FATAL: cannot open keyframe latents %s\n", kf_path); return 1; }
+            fseek(kff, 0, SEEK_END);
+            long kbytes = ftell(kff);
+            fseek(kff, 0, SEEK_SET);
+            if (kbytes <= 0 || ((size_t)kbytes % per_kf_bytes) != 0u || ((size_t)kbytes / per_kf_bytes) > H3_MAX_KEYFRAMES) {
+                fprintf(stderr, "FATAL: %s is %ld bytes; expected 1 or 2 keyframes of [24, %u, %u] fp32 (%zu bytes each)\n",
+                        kf_path, kbytes, H_lat, W_lat, per_kf_bytes);
+                fclose(kff);
+                return 1;
+            }
+            num_kf = (uint32_t)((size_t)kbytes / per_kf_bytes);
+            kf_lat = (float *)h3_alloc_aligned(64, (size_t)kbytes);
+            if (fread(kf_lat, 1u, (size_t)kbytes, kff) != (size_t)kbytes) {
+                fprintf(stderr, "FATAL: short read on keyframe latents %s\n", kf_path);
+                fclose(kff);
+                return 1;
+            }
+            fclose(kff);
+            const char *ap = kf_anchors;
+            for (uint32_t i = 0; i < num_kf; ++i) {
+                if (ap && *ap) {
+                    kf_is_last[i] = (*ap == 'l' || *ap == 'L') ? 1u : 0u;
+                    const char *comma = strchr(ap, ',');
+                    ap = comma ? comma + 1 : NULL;
+                } else {
+                    kf_is_last[i] = (i == 1u) ? 1u : 0u;
+                }
+            }
+        }
+
+        const uint8_t kf_tag = adaptive_hires ? 4u : 3u;
         H3PackedLayout fullL, coarseL;
-        h3_layout_build(&fullL,   T_lat, H_patch, W_patch, N_audio, T_text, 0);
+        h3_layout_build_kf(&fullL, T_lat, H_patch, W_patch, N_audio, T_text, 0, num_kf, kf_is_last, kf_tag);
         h3_layout_build(&coarseL, T_lat, H_patch, W_patch, N_audio, T_text, 1);
+
+        // Optional per-text-row AdaLN tags (a keyframe's vision block is tagged video = 0 by MiniMax-H3)
+        if (text_tags_path) {
+            uint8_t *tt = (uint8_t *)malloc(T_text);
+            FILE *ttf = fopen(text_tags_path, "rb");
+            if (!tt || !ttf || fread(tt, 1u, T_text, ttf) != T_text) {
+                fprintf(stderr, "FATAL: cannot read %u text tags from %s\n", T_text, text_tags_path);
+                return 1;
+            }
+            fclose(ttf);
+            for (uint32_t k = 0; k < T_text; ++k) {
+                if (tt[k] > 2u) { fprintf(stderr, "FATAL: text tag %u at row %u (allowed: 0, 1, 2)\n", tt[k], k); return 1; }
+                fullL.token_tags[fullL.num_video + N_audio + k]     = tt[k];
+                coarseL.token_tags[coarseL.num_video + N_audio + k] = tt[k];
+            }
+            free(tt);
+        }
 
         // Frontier 5B: Collapse 57.8 MB norm_out.linear onto shared V_r manifold -> 672 KB (168x faster, 1.2e-9 err!)
         const uint32_t norm_out_rows = 2u * H3_HIDDEN_SIZE;
@@ -453,8 +527,6 @@ int main(int argc, const char **argv) {
                         0.0f, norm_out_vr, (int)hdr.adaln_rank);
             free(tmp_w);
         }
-
-        const int adaptive_hires = (init_vid != NULL && bg_strength > 0.0f && bg_strength < denoise_strength);
 
         H3DualSchedule sched, sched_bg;
         float t_start_fg = (init_vid && denoise_strength < 0.999f) ? denoise_strength : 1.0f;
@@ -470,7 +542,9 @@ int main(int argc, const char **argv) {
 
         double t_init0 = h3_now_sec();
         H3BlockEngine *engine = [[H3BlockEngine alloc] initWithDevice:dev library:lib maxSeqLen:fullL.seq_len enableAne:use_ane];
-        engine.modSlots = adaptive_hires ? 4u : 3u;
+        // AdaLN slots: 3 (base), 4 (adaptive hires OR keyframes), 5 (keyframe-anchored adaptive hires!)
+        engine.modSlots = (adaptive_hires && fullL.num_keyframe_rows > 0u) ? 5u
+                        : ((adaptive_hires || fullL.num_keyframe_rows > 0u) ? 4u : 3u);
         double init_ms = (h3_now_sec() - t_init0) * 1e3;
 
         printf("========================================================================\n");
@@ -486,7 +560,8 @@ int main(int argc, const char **argv) {
                fullL.seq_len, fullL.num_video, N_audio, T_text, steps, shift_v, shift_a, t_start_fg, ode_beta, knot_gamma);
         printf("Mode / Seed   : Mode %s%s%s | seed=%llu | Init RSS=%.2f GiB\n\n",
                mode_b ? "B (Pyramid+Taylor)" : "A (Exact-Grid)", init_vid ? " [HIRES]" : "",
-               adaptive_hires ? " [ADAPTIVE-4SLOT]" : "", (unsigned long long)seed, current_phys_footprint_gib());
+               (engine.modSlots == 5u) ? " [PENTA-5SLOT]" : (adaptive_hires ? " [ADAPTIVE-4SLOT]" : ""),
+               (unsigned long long)seed, current_phys_footprint_gib());
 
         // 6. Draw exact initial Gaussian noise (or load & re-noise Stage-1 latents for 2-Stage Hires Refine!)
         float *vid_eps_raster = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
@@ -500,6 +575,31 @@ int main(int argc, const char **argv) {
         fill_randn(vid_eps_raster, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM, seed);
         memcpy(vid_x_raster, vid_eps_raster, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         fill_randn(aud_x, (size_t)N_audio * H3_AUDIO_CHANNELS, seed + 100003ULL);
+
+        // Keyframe rows: noised once to keyframe_t, patchified and projected once. The denoising loop feeds them
+        // on every step at t = max(t_video, keyframe_t) and never writes them (MiniMax-H3 fl2va).
+        const uint32_t N_kf = fullL.num_keyframe_rows;
+        float *kf_hidden = NULL;
+        if (N_kf > 0u) {
+            const size_t kf_n = (size_t)num_kf * 24u * H_lat * W_lat;
+            float *kf_eps  = (float *)h3_alloc_aligned(64, kf_n * sizeof(float));
+            float *kf_rows = (float *)h3_alloc_aligned(64, (size_t)N_kf * H3_VIDEO_PATCH_DIM * sizeof(float));
+            kf_hidden      = (float *)h3_alloc_aligned(64, (size_t)N_kf * H3_HIDDEN_SIZE * sizeof(float));
+            fill_randn(kf_eps, kf_n, seed + 500009ULL);
+            h3_keyframe_pack_rows(kf_lat, kf_eps, keyframe_t, num_kf, H_patch, W_patch, kf_rows);
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        (int)N_kf, (int)H3_HIDDEN_SIZE, (int)H3_VIDEO_PATCH_DIM,
+                        1.0f, kf_rows, (int)H3_VIDEO_PATCH_DIM, proj_in_w, (int)H3_VIDEO_PATCH_DIM,
+                        0.0f, kf_hidden, (int)H3_HIDDEN_SIZE);
+            for (uint32_t r = 0; r < N_kf; ++r) {
+                float *dst = kf_hidden + (size_t)r * H3_HIDDEN_SIZE;
+                for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dst[d] += proj_in_b[d];
+            }
+            free(kf_eps); free(kf_rows);
+            printf("Keyframes     : %u (%s%s%s) -> %u conditioning rows held at t=%.4f\n\n",
+                   num_kf, kf_is_last[0] ? "last" : "first", (num_kf > 1u) ? ", " : "",
+                   (num_kf > 1u) ? (kf_is_last[1] ? "last" : "first") : "", N_kf, keyframe_t);
+        }
 
         if (init_vid) {
             size_t total_v = (size_t)24u * T_lat * H_lat * W_lat;
@@ -610,27 +710,30 @@ int main(int argc, const char **argv) {
             h3_pyramid_downsample_2x2(vid_x_raster, vid_x_coarse, T_lat, H_patch, W_patch, H3_VIDEO_PATCH_DIM);
         }
 
-        // Reusable working buffers — FP32 residual stream bufH & bufHAudio; 4-slot bufMod supports adaptive hires!
+        // Reusable working buffers — FP32 residual stream bufH; up to 5-slot bufMod (fg/txt/aud/bg/kf)!
         id<MTLBuffer> bufH   = [dev newBufferWithLength:(size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufMod = [dev newBufferWithLength:(size_t)6u * 4u * H3_HIDDEN_SIZE * 2u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufMod = [dev newBufferWithLength:(size_t)6u * 5u * H3_HIDDEN_SIZE * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufIdx = [dev newBufferWithLength:fullL.seq_len options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufCos = [dev newBufferWithLength:(size_t)fullL.seq_len * 96u * 4u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufSin = [dev newBufferWithLength:(size_t)fullL.seq_len * 96u * 4u options:MTLResourceStorageModeShared];
 
         const uint32_t audioTextSeq = ((N_audio + T_text + 63u) / 64u) * 64u;
-        id<MTLBuffer> bufHAudio   = [dev newBufferWithLength:(size_t)audioTextSeq * H3_HIDDEN_SIZE * 4u options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufIdxAudio = [dev newBufferWithLength:audioTextSeq options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufCosAudio = [dev newBufferWithLength:(size_t)audioTextSeq * 96u * 4u options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufSinAudio = [dev newBufferWithLength:(size_t)audioTextSeq * 96u * 4u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufHAudio   = mode_b ? [dev newBufferWithLength:(size_t)audioTextSeq * H3_HIDDEN_SIZE * 4u options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufIdxAudio = mode_b ? [dev newBufferWithLength:audioTextSeq options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufCosAudio = mode_b ? [dev newBufferWithLength:(size_t)audioTextSeq * 96u * 4u options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufSinAudio = mode_b ? [dev newBufferWithLength:(size_t)audioTextSeq * 96u * 4u options:MTLResourceStorageModeShared] : nil;
 
         float *vid_morton_in = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         float *proj_tmp      = (float *)h3_alloc_aligned(64, (size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u);
         float *vel_vid       = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         float *vel_aud       = (float *)h3_alloc_aligned(64, (size_t)N_audio * H3_AUDIO_CHANNELS * 4u);
 
-        H3TaylorCache tcache;
-        h3_taylor_cache_init(&tcache, fullL.seq_len);
-        float *hStageSnap = (float *)h3_alloc_aligned(64, (size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u);
+        H3TaylorCache tcache = {};
+        float *hStageSnap = NULL;
+        if (mode_b) {
+            h3_taylor_cache_init(&tcache, fullL.seq_len);
+            hStageSnap = (float *)h3_alloc_aligned(64, (size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u);
+        }
 
         double total_sec = 0.0, peak_rss = current_phys_footprint_gib();
 
@@ -647,6 +750,8 @@ int main(int argc, const char **argv) {
             const float t_v  = 1.0f - sig_v;
             const float t_bg = 1.0f - sig_bg;
             const float t_a  = 1.0f - sig_a;
+            const float t_kf = fmaxf(t_v, keyframe_t);
+            const float t_slot3 = (!adaptive_hires && N_kf > 0u) ? t_kf : t_bg;
 
             int step_coarse = 0, step_record_tc = 0, step_taylor_skip = 0;
             if (mode_b && steps >= 4u) {
@@ -693,12 +798,16 @@ int main(int argc, const char **argv) {
                 for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dst[d] = src[d] + audio_proj_in_b[d];
             }
             memcpy(hDst + (size_t)(NV + N_audio) * H3_HIDDEN_SIZE, text_embeds, (size_t)T_text * H3_HIDDEN_SIZE * 4u);
+            const uint32_t stepKf = step_coarse ? 0u : N_kf; // keyframe rows follow the text rows
+            if (stepKf > 0u) {
+                memcpy(hDst + (size_t)(NV + N_audio + T_text) * H3_HIDDEN_SIZE, kf_hidden, (size_t)stepKf * H3_HIDDEN_SIZE * 4u);
+            }
 
             memcpy(bufIdx.contents, CurL->token_tags, S);
             memcpy(bufCos.contents, CurL->rope_cos, (size_t)S * 96u * 4u);
             memcpy(bufSin.contents, CurL->rope_sin, (size_t)S * 96u * 4u);
 
-            const uint32_t validS = NV + N_audio + T_text;
+            const uint32_t validS = NV + N_audio + T_text + stepKf;
             const uint32_t validAT = N_audio + T_text;
             if (step_taylor_skip) {
                 memset(bufIdxAudio.contents, 1, audioTextSeq);
@@ -722,6 +831,20 @@ int main(int argc, const char **argv) {
                 if (topk >= realCubes) topk = 0u;
             }
 
+            if (debug_layers) {
+                float in_v = 0, in_a = 0, in_t = 0, in_k = 0;
+                for (uint32_t r = 0; r < validS; ++r) {
+                    float m = 0;
+                    for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) { float av = fabsf(hDst[(size_t)r * H3_HIDDEN_SIZE + d]); if (av > m) m = av; }
+                    if (r < NV) { if (m > in_v) in_v = m; }
+                    else if (r < NV + N_audio) { if (m > in_a) in_a = m; }
+                    else if (r < NV + N_audio + T_text) { if (m > in_t) in_t = m; }
+                    else { if (m > in_k) in_k = m; }
+                }
+                printf("[DEBUG] step=%u input  : max_v=%.1f max_a=%.1f max_t=%.1f max_kf=%.1f | t_v=%.4f t_slot3=%.4f\n",
+                       step, in_v, in_a, in_t, in_k, t_v, t_slot3);
+                fflush(stdout);
+            }
             const double t_step0 = h3_now_sec();
             double sum_dma_ms = 0.0, sum_attn_ms = 0.0, sum_attn_g = 0.0, sum_attn_a = 0.0;
             double sum_lin_g = 0.0, sum_lin_a = 0.0, sum_lin_n = 0.0;
@@ -741,8 +864,10 @@ int main(int argc, const char **argv) {
                 }
 
                 H3BlockWeights bw = bind_ring_slot(ring[slot], &L, hdr.adaln_rank, hdr.quant_type);
-                if (adaptive_hires) {
-                    h3_adaln_eval_block_quad(&te, &basis, &bw.adaln, t_v, t_a, t_bg, (__fp16 *)bufMod.contents);
+                if (adaptive_hires && N_kf > 0u) {
+                    h3_adaln_eval_block_penta(&te, &basis, &bw.adaln, t_v, t_a, t_bg, t_kf, (__fp16 *)bufMod.contents);
+                } else if (adaptive_hires || N_kf > 0u) {
+                    h3_adaln_eval_block_quad(&te, &basis, &bw.adaln, t_v, t_a, t_slot3, (__fp16 *)bufMod.contents);
                 } else {
                     h3_adaln_eval_block_dual(&te, &basis, &bw.adaln, t_v, t_a, (__fp16 *)bufMod.contents);
                 }
@@ -773,6 +898,7 @@ int main(int argc, const char **argv) {
                 } else {
                     // Critical early/late edge layers (0..5, 44..49) always run 100% exact dense attention!
                     uint32_t blk_topk = (l < 6u || l >= 44u) ? 0u : topk;
+                    engine.debugCheckStages = (debug_layers && l >= 42u) ? YES : NO;
                     bp = [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
                                   ropeCos:bufCos ropeSin:bufSin
                                    seqLen:S validSeqLen:validS pinStartCube:pinStartCube sparseTopK:blk_topk useSummaryKV:NO applyHadamard:(hdr.apply_hadamard != 0u)];
@@ -787,21 +913,31 @@ int main(int argc, const char **argv) {
 
                 if (debug_layers) {
                     const float *hp = (const float *)bufH.contents;
-                    float mx_v = 0, mx_a = 0, mx_t = 0; int bad = 0;
+                    float mx_v = 0, mx_a = 0, mx_t = 0, mx_k = 0;
+                    int bad = 0; uint32_t br = 0, bd = 0; float bval = 0.0f;
                     for (uint32_t r = 0; r < validS; ++r) {
                         for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) {
                             float v = hp[(size_t)r * H3_HIDDEN_SIZE + d];
-                            if (!isfinite(v)) bad++;
-                            else {
+                            if (!isfinite(v)) {
+                                if (bad == 0) { br = r; bd = d; bval = v; }
+                                bad++;
+                            } else {
                                 float av = fabsf(v);
                                 if (r < NV) { if (av > mx_v) mx_v = av; }
                                 else if (r < NV + N_audio) { if (av > mx_a) mx_a = av; }
-                                else { if (av > mx_t) mx_t = av; }
+                                else if (r < NV + N_audio + T_text) { if (av > mx_t) mx_t = av; }
+                                else { if (av > mx_k) mx_k = av; }
                             }
                         }
                     }
-                    printf("[DEBUG] step=%u block=%02u: max_v=%.1f max_a=%.1f max_t=%.1f bad=%d\n",
-                           step, l, mx_v, mx_a, mx_t, bad);
+                    printf("[DEBUG] step=%u block=%02u: max_v=%.1f max_a=%.1f max_t=%.1f max_kf=%.1f bad=%d\n",
+                           step, l, mx_v, mx_a, mx_t, mx_k, bad);
+                    if (bad > 0) {
+                        const char *mod = (br < NV) ? "video" : ((br < NV + N_audio) ? "audio" : ((br < NV + N_audio + T_text) ? "text" : "kf"));
+                        const char *part = (br < bp.lin_m_gpu) ? "GPU" : ((br < bp.lin_m_gpu + bp.lin_m_ane) ? "ANE" : "AMX");
+                        printf("[DEBUG] FIRST NON-FINITE: block=%02u row=%u dim=%u val=%g mod=%s part=%s (mG=%u mN=%u mA=%u)\n",
+                               l, br, bd, bval, mod, part, bp.lin_m_gpu, bp.lin_m_ane, bp.lin_m_amx);
+                    }
                     fflush(stdout);
                     if (bad > 0) return 2;
                 }
@@ -1027,7 +1163,7 @@ int main(int argc, const char **argv) {
         free(hStageSnap); h3_taylor_cache_free(&tcache);
         h3_layout_free(&fullL); h3_layout_free(&coarseL);
         free(vid_eps_raster); free(vid_x_raster); free(vid_x_coarse); free(aud_x);
-        free(vid_D_prev); free(aud_D_prev); free(vid_is_bg); free(norm_out_vr);
+        free(vid_D_prev); free(aud_D_prev); free(vid_is_bg); free(norm_out_vr); free(kf_lat); free(kf_hidden);
         free(vid_morton_in); free(proj_tmp); free(vel_vid); free(vel_aud);
         free(text_embeds); free(gbuf);
     }

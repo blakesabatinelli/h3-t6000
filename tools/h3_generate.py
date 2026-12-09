@@ -130,27 +130,42 @@ def main():
     ap.add_argument("--dit", type=str, default=None, help="Explicit path to .h3m1 file (W4 or W8)")
     ap.add_argument("--ode-beta", type=float, default=0.0, help="Frontier 1: IF-AB2-u curvature weight (0=Euler, 0.35..1.0=AB2)")
     ap.add_argument("--knot-gamma", type=float, default=1.0, help="Frontier 1: Variational knot exponent (1.0=uniform, 1.4=variational)")
-    # Optional Stage 2B: 2-Stage Hires Latent Refinement!
-    ap.add_argument("--hires-height", type=int, default=0, help="Optional Stage 2B hires height (e.g. 448 or 544)")
-    ap.add_argument("--hires-width", type=int, default=0, help="Optional Stage 2B hires width (e.g. 768 or 960)")
+    # Optional Stage 2B: 2-Stage Hires Latent Refinement (works for BOTH text-only & keyframe-anchored!)
+    ap.add_argument("--hires-height", type=int, default=0, help="Optional Stage 2B hires height (e.g. 960 vertical or 576 landscape)")
+    ap.add_argument("--hires-width", type=int, default=0, help="Optional Stage 2B hires width (e.g. 576 vertical or 960 landscape)")
     ap.add_argument("--hires-steps", type=int, default=2, help="Stage 2B hires refinement steps (default 2)")
     ap.add_argument("--hires-strength", type=float, default=0.45, help="Stage 2B foreground denoise strength (default 0.45)")
     ap.add_argument("--hires-bg-strength", type=float, default=0.22, help="Frontier 7: Spatially-adaptive background strength (0=uniform)")
+    ap.add_argument("--hires-sparse-pct", type=int, default=-1, help="Stage 2B middle-layer sparse pct (-1=auto 40%% on S>=14k, 0=exact dense)")
+    # Optional first / last frame conditioning (MiniMax-H3 fl2va). Mode A only. See tools/h3_keyframes.py.
+    ap.add_argument("--first-frame", type=str, default=None, help="Image the video starts from (stretched onto the canvas)")
+    ap.add_argument("--last-frame", type=str, default=None, help="Image the video ends on (cover-cropped when --first-frame is also given)")
+    ap.add_argument("--keyframe-t", type=float, default=0.999, help="Level the keyframe rows are held at (released model: 0.999)")
+    ap.add_argument("--no-vision", action="store_true", help="Skip Qwen3-VL vision tower even when keyframes are provided")
+    # Stage 4: Broadcast Super-Resolution + Mastering
+    ap.add_argument("--upscale", type=str, default="none", choices=["none", "2x", "1080p", "4k"],
+                    help="Stage 4 Broadcast SPAN VSR upscaling (none, 2x, 1080p, 4k)")
+    ap.add_argument("--vsr-temporal", type=float, default=0.15, help="Stage 4 motion-gated temporal anti-shimmer weight (0=off, default 0.15)")
+    ap.add_argument("--master", type=str, default="mp4", choices=["mp4", "hevc10", "prores"],
+                    help="Delivery master: mp4 (16M H.264), hevc10 (10-bit HEVC Main10), prores (10-bit 4:2:2 ProRes 422 HQ .mov)")
     ap.add_argument("--models-dir", type=str, default="models")
+    ap.add_argument("--debug", action="store_true", help="Print per-block max / non-finite counts from the DiT runner")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     models = os.path.join(root, args.models_dir) if not os.path.isabs(args.models_dir) else args.models_dir
 
-    dit_path = args.dit if args.dit else os.path.join(models, "minimax_h3_dit.h3m1")
-    enc_path = os.path.join(models, "qwen3vl_50l.h3enc")
-    tok_dir  = os.path.join(models, "tokenizer")
-    vae_dir  = os.path.join(models, "vae")
-    avae_dir = os.path.join(models, "audio_vae")
-    mlib     = os.path.join(root, "build", "h3_kernels.metallib")
-    bin_enc  = os.path.join(root, "build", "h3_qwen3_enc")
-    bin_dit  = os.path.join(root, "build", "h3_t6000")
+    dit_path    = args.dit if args.dit else os.path.join(models, "minimax_h3_dit.h3m1")
+    enc_path    = os.path.join(models, "qwen3vl_50l.h3enc")
+    tok_dir     = os.path.join(models, "tokenizer")
+    vis_dir     = os.path.join(models, "qwen3vl_vision")
+    vae_dir     = os.path.join(models, "vae")
+    avae_dir    = os.path.join(models, "audio_vae")
+    span_path   = os.path.join(models, "upscaler", "2xNomosUni_span_multijpg.safetensors")
+    mlib        = os.path.join(root, "build", "h3_kernels.metallib")
+    bin_enc     = os.path.join(root, "build", "h3_qwen3_enc")
+    bin_dit     = os.path.join(root, "build", "h3_t6000")
 
     for p in (dit_path, enc_path, tok_dir, vae_dir, avae_dir, mlib, bin_enc, bin_dit):
         if not os.path.exists(p):
@@ -164,28 +179,69 @@ def main():
     T_aud = int(round(num_frames / 24.0 * 40.0))
 
     with tempfile.TemporaryDirectory(prefix="h3_gen_") as tmp:
-        tok_bin = os.path.join(tmp, "tokens.bin")
-        emb_bin = os.path.join(tmp, "prompt_embeds.bin")
-        vid_bin = os.path.join(tmp, "video_latents.bin")
-        aud_bin = os.path.join(tmp, "audio_latents.bin")
-        wav_out = os.path.join(tmp, "audio.wav")
-        raw_vid = os.path.join(tmp, "video_rgb24.raw")
+        tok_bin   = os.path.join(tmp, "tokens.bin")
+        tags_bin  = os.path.join(tmp, "text_tags.bin")
+        vpack_bin = os.path.join(tmp, "vision_pack.bin")
+        emb_bin   = os.path.join(tmp, "prompt_embeds.bin")
+        vid_bin   = os.path.join(tmp, "video_latents.bin")
+        aud_bin   = os.path.join(tmp, "audio_latents.bin")
+        wav_out   = os.path.join(tmp, "audio.wav")
+        raw_vid   = os.path.join(tmp, "video_rgb24.raw")
 
         # ------------------------------------------------------------------
-        # Stage 0: Tokenize prompt verbatim (MiniMaxH3TextEncoderStep spec)
+        # Stage K (optional): encode first / last keyframes with the VAE encoder (fl2va conditioning latents)
         # ------------------------------------------------------------------
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(os.path.join(tok_dir, "tokenizer.json"))
-        ids = tok.encode(args.prompt, add_special_tokens=False).ids
-        if not ids:
-            raise ValueError("Empty prompt tokenization")
-        np.asarray(ids, dtype=np.int32).tofile(tok_bin)
-        print(f"[Stage 0] Tokenized prompt -> {len(ids)} tokens", flush=True)
+        kf_args = []
+        kf_images = []
+        kf_anchors = []
+        if args.first_frame or args.last_frame:
+            if args.mode != "A":
+                print("ERROR: --first-frame / --last-frame need --mode A", file=sys.stderr)
+                sys.exit(1)
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from h3_keyframes import prepare_keyframe_latents
+            t_kf = time.perf_counter()
+            kf_lat, kf_anchors, kf_images = prepare_keyframe_latents(
+                vae_dir, args.first_frame, args.last_frame, args.width, args.height
+            )
+            kf_bad = int((~np.isfinite(kf_lat)).sum())
+            print(f"[Stage K] keyframe latents: min={np.nanmin(kf_lat):.3f} max={np.nanmax(kf_lat):.3f} "
+                  f"mean={np.nanmean(kf_lat):.3f} std={np.nanstd(kf_lat):.3f} non-finite={kf_bad}", flush=True)
+            if kf_bad or float(np.nanmax(np.abs(kf_lat))) > 50.0:
+                print("ERROR: keyframe latents are non-finite or out of range; the VAE encode is broken, not the DiT",
+                      file=sys.stderr)
+                sys.exit(1)
+            kf_bin = os.path.join(tmp, "keyframes.bin")
+            kf_lat.tofile(kf_bin)
+            kf_args = ["--keyframes", kf_bin, "--keyframe-anchors", ",".join(kf_anchors), "--keyframe-t", str(args.keyframe_t)]
+            print(f"[Stage K] Encoded {len(kf_anchors)} keyframe(s) ({', '.join(kf_anchors)}) -> latents {kf_lat.shape} "
+                  f"in {time.perf_counter() - t_kf:.1f}s", flush=True)
+
+        # ------------------------------------------------------------------
+        # Stage 0 / 0.5: Tokenize prompt (+ Qwen3-VL Vision Tower when keyframes & vision weights exist!)
+        # ------------------------------------------------------------------
+        enc_extra = []
+        text_tag_args = []
+        vis_weights = os.path.join(vis_dir, "vision_fp16.safetensors")
+        if kf_images and not args.no_vision and os.path.exists(vis_weights):
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from h3_vision import encode_fl2va_vision_pack
+            encode_fl2va_vision_pack(vis_dir, tok_dir, args.prompt, kf_images, tok_bin, tags_bin, vpack_bin)
+            enc_extra = ["--vision-pack", vpack_bin]
+            text_tag_args = ["--text-tags", tags_bin]
+        else:
+            from tokenizers import Tokenizer
+            tok = Tokenizer.from_file(os.path.join(tok_dir, "tokenizer.json"))
+            ids = tok.encode(args.prompt, add_special_tokens=False).ids
+            if not ids:
+                raise ValueError("Empty prompt tokenization")
+            np.asarray(ids, dtype=np.int32).tofile(tok_bin)
+            print(f"[Stage 0] Tokenized prompt -> {len(ids)} tokens", flush=True)
 
         # ------------------------------------------------------------------
         # Stage 1: Bare-Metal 50-Layer NVMe-Streaming Qwen3-VL-32B Encoder
         # ------------------------------------------------------------------
-        subprocess.run([bin_enc, enc_path, mlib, tok_bin, emb_bin], check=True)
+        subprocess.run([bin_enc, enc_path, mlib, tok_bin, emb_bin] + enc_extra, check=True)
 
         # ------------------------------------------------------------------
         # Stage 2A: Bare-Metal 50-Layer Tri-Silicon MiniMax-H3 DiT Base Pass
@@ -207,6 +263,9 @@ def main():
             "--ode-beta", str(args.ode_beta),
             "--knot-gamma", str(args.knot_gamma),
         ]
+        dit_cmd += kf_args + text_tag_args
+        if args.debug:
+            dit_cmd.append("--debug")
         if args.no_ane:
             dit_cmd.append("--no-ane")
         if args.dense_attn:
@@ -216,7 +275,7 @@ def main():
         final_h, final_w = args.height, args.width
 
         # ------------------------------------------------------------------
-        # Stage 2B (Optional): 2-Stage Hires Latent Refinement!
+        # Stage 2B (Optional): 2-Stage Keyframe-Anchored DCT-II Adaptive Hires!
         # ------------------------------------------------------------------
         if args.hires_height > 0 and args.hires_width > 0:
             H_lat_base = args.height // 16
@@ -226,9 +285,29 @@ def main():
             up_bin = os.path.join(tmp, "video_latents_up.bin")
             hi_bin = os.path.join(tmp, "video_latents_hi.bin")
 
+            hi_kf_args = []
+            if args.first_frame or args.last_frame:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                from h3_keyframes import prepare_keyframe_latents
+                t_kfh = time.perf_counter()
+                kf_lat_hi, kf_anc_hi, _ = prepare_keyframe_latents(
+                    vae_dir, args.first_frame, args.last_frame, args.hires_width, args.hires_height
+                )
+                kf_hi_bin = os.path.join(tmp, "keyframes_hi.bin")
+                kf_lat_hi.tofile(kf_hi_bin)
+                hi_kf_args = ["--keyframes", kf_hi_bin, "--keyframe-anchors", ",".join(kf_anc_hi), "--keyframe-t", str(args.keyframe_t)]
+                print(f"[Stage 2B-K] Re-encoded {len(kf_anc_hi)} high-res keyframe(s) @ {args.hires_width}x{args.hires_height} in {time.perf_counter()-t_kfh:.1f}s", flush=True)
+
+            hi_vid_tokens = T_lat * (H_lat_hi // 2) * (W_lat_hi // 2)
+            hi_sparse = args.hires_sparse_pct
+            if hi_sparse < 0:
+                # Auto: 45% Full-128d Audio+Keyframe-Exact co-exec sparse on hires grids (edge/audio/text/kf stay 100% dense!)
+                hi_sparse = 45 if (hi_vid_tokens >= 6000 and not args.dense_attn) else 0
+
             print(
                 f"\n[Stage 2B] 2-Stage Hires Latent Refine: {args.width}x{args.height} -> "
-                f"{args.hires_width}x{args.hires_height} ({args.hires_steps} steps, str={args.hires_strength:.2f}, keep-audio)",
+                f"{args.hires_width}x{args.hires_height} ({args.hires_steps} steps, str={args.hires_strength:.2f}, "
+                f"bg={args.hires_bg_strength:.2f}, sparse={hi_sparse}%, kf={len(hi_kf_args)>0}, keep-audio)",
                 flush=True,
             )
             base_v = np.fromfile(vid_bin, dtype=np.float32).reshape(1, 24, T_lat, H_lat_base, W_lat_base)
@@ -253,8 +332,11 @@ def main():
                 "--ode-beta", str(args.ode_beta),
                 "--mode", "A",
                 "--seed", str(args.seed + 7919),
-                "--sparse-pct", str(args.sparse_pct),
+                "--sparse-pct", str(hi_sparse),
             ]
+            hi_cmd += hi_kf_args + text_tag_args
+            if args.debug:
+                hi_cmd.append("--debug")
             if args.no_ane:
                 hi_cmd.append("--no-ane")
             if args.dense_attn:
@@ -308,9 +390,18 @@ def main():
         del vae
         if device.type == "mps":
             torch.mps.empty_cache()
-        rgb.tofile(raw_vid)
         F_out, H_out, W_out, _ = rgb.shape
         print(f"[Stage 3A] Decoded {F_out} frames ({W_out}x{H_out}) in {time.perf_counter() - t_vae:.1f}s", flush=True)
+
+        # ------------------------------------------------------------------
+        # Stage 4 (Optional): Broadcast SPAN VSR + Temporal Anti-Shimmer!
+        # ------------------------------------------------------------------
+        if args.upscale != "none":
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from h3_upscale import upscale_video_broadcast
+            rgb = upscale_video_broadcast(rgb, args.upscale, span_path, temporal_stab=args.vsr_temporal)
+            F_out, H_out, W_out, _ = rgb.shape
+        rgb.tofile(raw_vid)
 
         print(f"[Stage 3B] Decoding Stereo Audio Latents {(2, 32, T_aud)} via H3-AudioVAE (BigVGAN 32kHz)...", flush=True)
         t_aud = time.perf_counter()
@@ -333,18 +424,32 @@ def main():
             wf.writeframes(pcm16.tobytes())
         print(f"[Stage 3B] Decoded {pcm16.shape[0]/32000.0:.2f}s 32 kHz stereo audio in {time.perf_counter() - t_aud:.1f}s", flush=True)
 
-        # Mux via Apple VideoToolbox hardware H.264 + AAC
-        print(f"[Stage 3C] Muxing playable MP4 -> {args.out}", flush=True)
+        # Mux via Apple Silicon Hardware Media Engine (H.264 / 10-bit HEVC Main10 / 10-bit ProRes 422 HQ)
+        out_path = args.out
+        if args.master == "prores" and out_path.lower().endswith(".mp4"):
+            out_path = out_path[:-4] + ".mov"
+
+        af_chain = "aresample=48000,loudnorm=I=-16:TP=-1.5:LRA=11"
+        if args.master == "prores":
+            vid_enc = ["-c:v", "prores_videotoolbox", "-profile:v", "hq", "-pix_fmt", "p210le"]
+            aud_enc = ["-af", af_chain, "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2"]
+        elif args.master == "hevc10":
+            vid_enc = ["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1", "-b:v", "24M"]
+            aud_enc = ["-af", af_chain, "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2"]
+        else:
+            vid_enc = ["-c:v", "h264_videotoolbox", "-b:v", "16M", "-pix_fmt", "yuv420p"]
+            aud_enc = ["-af", af_chain, "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2"]
+
+        print(f"[Stage 3C] Mastering {W_out}x{H_out} ({args.master}, 48 kHz broadcast stereo) -> {out_path}", flush=True)
         subprocess.run([
             "ffmpeg", "-y", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W_out}x{H_out}", "-r", "24", "-i", raw_vid,
             "-i", wav_out,
-            "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "32000",
-            "-shortest", args.out,
+            *vid_enc, *aud_enc,
+            "-shortest", out_path,
         ], check=True)
 
-    print(f"\n[DONE] Generated {args.out} end-to-end in {time.perf_counter() - t_all:.1f}s!", flush=True)
+    print(f"\n[DONE] Generated {out_path} ({W_out}x{H_out}, {args.master}) end-to-end in {time.perf_counter() - t_all:.1f}s!", flush=True)
 
 
 if __name__ == "__main__":

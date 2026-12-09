@@ -52,7 +52,18 @@ void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp1
                              __fp16 *O_out, __fp16 *K_pack_scratch,
                              uint32_t seq_len, uint32_t num_heads,
                              uint32_t h_begin, uint32_t h_end,
-                             float inv_sqrt_d, int num_threads);
+                             float inv_sqrt_d, float out_scale, int num_threads);
+
+// Bare-metal Dual-AMX Audio/Keyframe-Exact Block-Sparse FlashAttention-2 (co-executed with GPU!)
+//   - Queries touching >= pin_start_tok (audio + text + keyframes) execute 100% EXACT DENSE!
+//   - Video queries attend over exact topk_idx[h, q_cube, 0..topk_cubes-1] 64-token cubes!
+void h3_amx_flash_attn_sparse(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                              const uint16_t *topk_idx,
+                              __fp16 *O_out, __fp16 *K_pack_scratch,
+                              uint32_t seq_len, uint32_t num_heads,
+                              uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
+                              uint32_t h_begin, uint32_t h_end,
+                              float inv_sqrt_d, float out_scale, int num_threads);
 
 #ifdef __cplusplus
 }

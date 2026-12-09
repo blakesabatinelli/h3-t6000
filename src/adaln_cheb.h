@@ -77,6 +77,15 @@ void h3_adaln_eval_block_quad(const H3TimeEmbedder *te,
                               float t_video_fg, float t_audio, float t_video_bg,
                               __fp16 *out_mod_6x4x5376);
 
+// Penta-slot AdaLN evaluation for Keyframe-Anchored Spatially-Adaptive Hires Refinement:
+//   slot 0 = video_fg (t_video_fg), slot 1 = text (t_video_fg), slot 2 = audio (t_audio),
+//   slot 3 = video_bg (t_video_bg), slot 4 = keyframe (t_kf, uses video modality weights!)
+void h3_adaln_eval_block_penta(const H3TimeEmbedder *te,
+                               const H3AdaLnManifoldBasis *basis,
+                               const H3AdaLnChebBlock *blk,
+                               float t_video_fg, float t_audio, float t_video_bg, float t_kf,
+                               __fp16 *out_mod_6x5x5376);
+
 void h3_adaln_free_basis(H3AdaLnManifoldBasis *basis);
 void h3_adaln_free_block(H3AdaLnChebBlock *blk);
 

@@ -52,7 +52,7 @@ EDITS = [
      '                    pmeta.ane_active = engine.aneActive ? 1u : 0u;\n'
      '                    pmeta.width = width; pmeta.height = height; pmeta.num_frames = num_frames;\n'
      '                    pmeta.hidden = H3_HIDDEN_SIZE;\n'
-     '                    pmeta.t_video = t_v; pmeta.t_audio = t_a; pmeta.t_bg = t_bg;\n'
+     '                    pmeta.t_video = t_v; pmeta.t_audio = t_a; pmeta.t_bg = t_slot3;\n'
      '                    pmeta.sigma_v = sig_v; pmeta.sigma_a = sig_a; pmeta.shift_v = shift_v; pmeta.shift_a = shift_a;\n'
      '                    h3_parity_dump_pre(parity_dir, &pmeta, bufH.contents, bufMod.contents, bufIdx.contents,\n'
      '                                       bufCos.contents, bufSin.contents);\n'

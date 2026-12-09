@@ -66,6 +66,7 @@ typedef struct {
 
 @property (nonatomic, readonly) BOOL aneActive;
 @property (nonatomic) uint32_t modSlots; // 3 (default: vid/txt/aud) or 4 (adaptive hires: fg/txt/aud/bg!)
+@property (nonatomic) BOOL debugCheckStages; // When YES, checks each intermediate stage for non-finite values!
 
 // Execute one complete MiniMaxH3TransformerBlock over packed sequence H[seq_len, 5376] (in-place)
 //   sparse_topk == 0  -> exact dense FlashAttention-2

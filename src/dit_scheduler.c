@@ -91,7 +91,18 @@ static void fill_rope_row(float *rope_cos, float *rope_sin, const float *inv_fre
 void h3_layout_build(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
                      uint32_t num_audio, uint32_t num_text, int coarse_2x2)
 {
+    h3_layout_build_kf(L, T_lat, H_patch, W_patch, num_audio, num_text, coarse_2x2, 0u, NULL, 0u);
+}
+
+void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
+                        uint32_t num_audio, uint32_t num_text, int coarse_2x2,
+                        uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag)
+{
     memset(L, 0, sizeof(*L));
+    if (coarse_2x2 || anchor_is_last == NULL) num_keyframes = 0u;
+    if (num_keyframes > H3_MAX_KEYFRAMES) num_keyframes = H3_MAX_KEYFRAMES;
+    const uint32_t kf_rows_per_frame = H_patch * W_patch;
+    const uint32_t kf_rows = num_keyframes * kf_rows_per_frame;
     uint32_t H_eff = coarse_2x2 ? ((H_patch + 1u) / 2u) : H_patch;
     uint32_t W_eff = coarse_2x2 ? ((W_patch + 1u) / 2u) : W_patch;
 
@@ -102,7 +113,11 @@ void h3_layout_build(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32
     L->num_audio = num_audio;
     L->num_text  = num_text;
 
-    uint32_t raw_seq = L->num_video + num_audio + num_text;
+    L->num_keyframes      = num_keyframes;
+    L->num_keyframe_rows  = kf_rows;
+    L->keyframe_row_start = L->num_video + num_audio + num_text;
+
+    uint32_t raw_seq = L->num_video + num_audio + num_text + kf_rows;
     L->seq_len    = ((raw_seq + 63u) / 64u) * 64u;
     L->pad_tokens = L->seq_len - raw_seq;
 
@@ -194,14 +209,57 @@ void h3_layout_build(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32
     }
 
     // 3. Text tokens (tag 1, sit on time axis at 0..num_text-1!) + any trailing padding
-    for (uint32_t k = 0; k < num_text + L->pad_tokens; ++k) {
+    for (uint32_t k = 0; k < num_text + kf_rows + L->pad_tokens; ++k) {
         uint32_t s = L->num_video + num_audio + k;
         L->token_tags[s] = 1u;
         float ft = (k < num_text) ? (float)k : 0.0f;
         fill_rope_row(L->rope_cos, L->rope_sin, inv_freq, s, ft, 0.0f, 0.0f);
     }
 
+    // 4. Keyframe conditioning rows (fl2va): one full frame of patches per keyframe, all at one rotary time.
+    //    "first" sits at the origin of the media clock (= num_text); "last" at origin + total span - 5/3,
+    //    matching MiniMaxH3PrepareLayoutStep.build_packed_sequence in diffusers.
+    if (kf_rows > 0u) {
+        double total_span = 0.0;
+        for (uint32_t t = 0; t < T_lat; ++t) total_span += (5.0 / 3.0) * FPER_LAT[t % 5u];
+        for (uint32_t i = 0; i < num_keyframes; ++i) {
+            double anchor = (double)num_text + (anchor_is_last[i] ? (total_span - 5.0 / 3.0) : 0.0);
+            for (uint32_t h = 0; h < H_patch; ++h) {
+                for (uint32_t w = 0; w < W_patch; ++w) {
+                    uint32_t s = L->keyframe_row_start + i * kf_rows_per_frame + h * W_patch + w;
+                    L->token_tags[s] = keyframe_tag;
+                    fill_rope_row(L->rope_cos, L->rope_sin, inv_freq, s, (float)anchor, (float)h_grid[h], (float)w_grid[w]);
+                }
+            }
+        }
+    }
+
     free(h_grid); free(w_grid); free(t_grid);
+}
+
+void h3_keyframe_pack_rows(const float *latents, const float *noise, float t_kf,
+                           uint32_t num_keyframes, uint32_t H_patch, uint32_t W_patch, float *rows_out)
+{
+    const uint32_t H_lat = H_patch * 2u, W_lat = W_patch * 2u;
+    const size_t plane = (size_t)H_lat * W_lat;
+    const float a = t_kf, b = 1.0f - t_kf;
+    for (uint32_t i = 0; i < num_keyframes; ++i) {
+        const float *lat = latents + (size_t)i * 24u * plane;
+        const float *eps = noise   + (size_t)i * 24u * plane;
+        for (uint32_t hp = 0; hp < H_patch; ++hp) {
+            for (uint32_t wp = 0; wp < W_patch; ++wp) {
+                float *dst = rows_out + ((size_t)i * H_patch * W_patch + (size_t)hp * W_patch + wp) * 96u;
+                for (uint32_t c = 0; c < 24u; ++c) {
+                    for (uint32_t ph = 0; ph < 2u; ++ph) {
+                        for (uint32_t pw = 0; pw < 2u; ++pw) {
+                            size_t idx = (size_t)c * plane + (size_t)(hp * 2u + ph) * W_lat + (wp * 2u + pw);
+                            dst[(c * 2u + ph) * 2u + pw] = a * lat[idx] + b * eps[idx];
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 void h3_layout_free(H3PackedLayout *L) {

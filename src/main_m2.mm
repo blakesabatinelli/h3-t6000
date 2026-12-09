@@ -604,6 +604,70 @@ int main(int argc, const char **argv) {
             free(Ad); free(Wd); free(Cd);
         }
 
+        // ------------------------------------------------------------------
+        // [6/6] GPU vs Dual-AMX Sparse FlashAttention-2 Co-Execution Parity!
+        // ------------------------------------------------------------------
+        printf("\n[6/6] GPU vs DUAL-AMX SPARSE FLASHATTENTION-2 PARITY (S=512, pin=384, topk=4)\n");
+        {
+            const uint32_t S_sp = 512u, H_sp = 8u, C_sp = 8u, K_sp = 4u, PIN_sp = 384u;
+            const float inv_sd = 1.0f / sqrtf(128.0f), out_sc = 1.0f / 64.0f;
+            id<MTLBuffer> bQhm = [dev newBufferWithLength:(size_t)H_sp * S_sp * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bKhm = [dev newBufferWithLength:(size_t)H_sp * S_sp * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bVhm = [dev newBufferWithLength:(size_t)H_sp * S_sp * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bIdx = [dev newBufferWithLength:(size_t)H_sp * C_sp * K_sp * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bDum = [dev newBufferWithLength:256u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOG  = [dev newBufferWithLength:(size_t)S_sp * H_sp * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOA  = [dev newBufferWithLength:(size_t)S_sp * H_sp * 128u * 2u options:MTLResourceStorageModeShared];
+            __fp16 *kpack = (__fp16 *)h3_alloc_aligned(64, (size_t)C_sp * 128u * 64u * 2u);
+
+            uint64_t rs = 0x5A17BEEFULL;
+            __fp16 *qp = (__fp16 *)bQhm.contents, *kp = (__fp16 *)bKhm.contents, *vp = (__fp16 *)bVhm.contents;
+            for (size_t i = 0; i < (size_t)H_sp * S_sp * 128u; ++i) {
+                qp[i] = (__fp16)(((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f);
+                kp[i] = (__fp16)(((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f);
+                vp[i] = (__fp16)(((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f);
+            }
+            uint16_t *ti = (uint16_t *)bIdx.contents;
+            for (uint32_t h = 0; h < H_sp; ++h)
+                for (uint32_t c = 0; c < C_sp; ++c) {
+                    ti[(h * C_sp + c) * K_sp + 0u] = (uint16_t)c;
+                    ti[(h * C_sp + c) * K_sp + 1u] = (uint16_t)((c + 1u) % C_sp);
+                    ti[(h * C_sp + c) * K_sp + 2u] = 6u;
+                    ti[(h * C_sp + c) * K_sp + 3u] = 7u;
+                }
+
+            NSError *es = nil;
+            id<MTLComputePipelineState> pSp = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"h3_flash_attn_nope32_sparse"] error:&es];
+            id<MTLCommandQueue> qs = [dev newCommandQueue];
+            struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc; } fp = {
+                S_sp, H_sp, C_sp, K_sp, inv_sd, 0.0f, PIN_sp, 0u, out_sc
+            };
+            id<MTLCommandBuffer> cb = [qs commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pSp];
+            [enc setBuffer:bQhm offset:0 atIndex:0]; [enc setBuffer:bKhm offset:0 atIndex:1];
+            [enc setBuffer:bVhm offset:0 atIndex:2]; [enc setBuffer:bIdx offset:0 atIndex:3];
+            [enc setBuffer:bDum offset:0 atIndex:4]; [enc setBuffer:bDum offset:0 atIndex:5];
+            [enc setBuffer:bOG  offset:0 atIndex:6]; [enc setBytes:&fp length:sizeof(fp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(H_sp, (S_sp + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            h3_amx_flash_attn_sparse(qp, kp, vp, ti, (__fp16 *)bOA.contents, kpack,
+                                     S_sp, H_sp, C_sp, K_sp, PIN_sp, 0u, H_sp, inv_sd, out_sc, 8);
+
+            double sq = 0.0, ref = 0.0, mx = 0.0;
+            const __fp16 *og = (const __fp16 *)bOG.contents, *oa = (const __fp16 *)bOA.contents;
+            for (size_t i = 0; i < (size_t)S_sp * H_sp * 128u; ++i) {
+                double d = fabs((double)(float)og[i] - (double)(float)oa[i]);
+                if (d > mx) mx = d;
+                sq += d * d; ref += (double)(float)og[i] * (double)(float)og[i];
+            }
+            double rel = sqrt(sq / (ref + 1e-18));
+            printf("  GPU vs Dual-AMX Sparse FlashAttn-2 : max_err=%.2e rel_l2=%.2e (%s)\n",
+                   mx, rel, (rel < 5e-3) ? "PASS!" : "FAIL!");
+            free(kpack);
+        }
+
         printf("\n========================================================================\n");
         printf(" Milestone 2 Complete.\n");
         printf("========================================================================\n");

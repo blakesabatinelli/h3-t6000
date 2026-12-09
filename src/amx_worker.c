@@ -719,15 +719,20 @@ static inline float32x4_t neon_exp2_f32(float32x4_t x) {
 }
 
 typedef struct {
-    const __fp16 *Q_h;     // [S, 128]
-    const __fp16 *K_pack;  // [K_tiles, 128, 64]
-    const __fp16 *V_h;     // [S, 128]
-    __fp16       *O_out;   // [S, num_heads * 128]
-    uint32_t      seq_len;
-    uint32_t      num_heads;
-    uint32_t      head_idx;
-    uint32_t      qt_begin, qt_end;
-    float         inv_sqrt_d;
+    const __fp16   *Q_h;     // [S, 128]
+    const __fp16   *K_pack;  // [K_tiles, 128, 64]
+    const __fp16   *V_h;     // [S, 128]
+    const uint16_t *topk_idx; // Optional: [H, pad_cubes, topk_cubes] (NULL = dense!)
+    __fp16         *O_out;   // [S, num_heads * 128]
+    uint32_t        seq_len;
+    uint32_t        num_heads;
+    uint32_t        head_idx;
+    uint32_t        pad_cubes;
+    uint32_t        topk_cubes;
+    uint32_t        pin_start_tok;
+    uint32_t        qt_begin, qt_end;
+    float           inv_sqrt_d;
+    float           out_scale;
 } AmxFlashHeadJob;
 
 static void *amx_flash_head_thread(void *arg) {
@@ -770,7 +775,17 @@ static void *amx_flash_head_thread(void *arg) {
         memset(O_f32, 0, sizeof(O_f32));
         for (uint32_t r = 0; r < 32u; ++r) { row_m[r] = -1e20f; row_l[r] = 0.0f; }
 
-        for (uint32_t kt = 0; kt < ktiles; ++kt) {
+        const int is_sparse = (job->topk_idx != NULL && job->topk_cubes > 0u &&
+                               (job->pin_start_tok == 0u || (q0 + 31u) < job->pin_start_tok));
+        const uint32_t q_cube = q0 >> 6u;
+        const uint16_t *sel = is_sparse
+            ? (job->topk_idx + ((size_t)job->head_idx * job->pad_cubes + q_cube) * job->topk_cubes)
+            : NULL;
+        const uint32_t num_iters = is_sparse ? job->topk_cubes : ktiles;
+
+        for (uint32_t it = 0; it < num_iters; ++it) {
+            const uint32_t kt = is_sparse ? (uint32_t)sel[it] : it;
+            if (kt >= ktiles) continue;
             const uint32_t k0 = kt * 64u;
             const uint32_t valid_k = (k0 + 64u <= S) ? 64u : (S - k0);
             const __fp16 *Kp = job->K_pack + (size_t)kt * 128u * 64u;
@@ -848,7 +863,7 @@ static void *amx_flash_head_thread(void *arg) {
                 float m_new = (m_blk > m_old) ? m_blk : m_old;
                 float alpha = (m_old > -1e15f) ? exp2f(m_old - m_new) : 0.0f;
 
-                if (alpha != 1.0f && kt > 0u) {
+                if (alpha != 1.0f && it > 0u) {
                     float *orow = O_f32 + r * 128u;
                     float32x4_t va = vdupq_n_f32(alpha);
                     for (uint32_t d = 0; d < 128u; d += 16u) {
@@ -956,9 +971,9 @@ static void *amx_flash_head_thread(void *arg) {
             }
         }
 
-        // Normalize & write final O[q0..q0+valid_q-1, h*128..h*128+127]
+        // Normalize & write final O[q0..q0+valid_q-1, h*128..h*128+127] (scaled by exact out_scale!)
         for (uint32_t r = 0; r < valid_q; ++r) {
-            float inv_l = 1.0f / fmaxf(row_l[r], 1e-30f);
+            float inv_l = job->out_scale / fmaxf(row_l[r], 1e-30f);
             float32x4_t vin = vdupq_n_f32(inv_l);
             const float *src = O_f32 + r * 128u;
             __fp16      *dst = job->O_out + (size_t)(q0 + r) * oStride + hOff;
@@ -1000,11 +1015,13 @@ static void *amx_kpack_thread(void *arg) {
     return NULL;
 }
 
-void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
-                             __fp16 *O_out, __fp16 *K_pack_scratch,
-                             uint32_t seq_len, uint32_t num_heads,
-                             uint32_t h_begin, uint32_t h_end,
-                             float inv_sqrt_d, int num_threads)
+void h3_amx_flash_attn_sparse(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                              const uint16_t *topk_idx,
+                              __fp16 *O_out, __fp16 *K_pack_scratch,
+                              uint32_t seq_len, uint32_t num_heads,
+                              uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
+                              uint32_t h_begin, uint32_t h_end,
+                              float inv_sqrt_d, float out_scale, int num_threads)
 {
     if (h_begin >= h_end || seq_len == 0u) return;
     if (num_threads < 1) num_threads = 1;
@@ -1037,15 +1054,27 @@ void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp1
         amx_kpack_thread(&kjobs[0]);
         for (int t = 1; t < nt_k; ++t) pthread_join(threads[t], NULL);
 
-        // 2. Execute exact dense FlashAttention-2 for head h across all 8 threads!
+        // 2. Execute exact dense or Audio/Keyframe-Exact sparse FlashAttention-2 for head h across all 8 threads!
         uint32_t qb = 0;
         for (int t = 0; t < nt_q; ++t) {
             uint32_t cnt = qtiles / (uint32_t)nt_q + ((uint32_t)t < (qtiles % (uint32_t)nt_q) ? 1u : 0u);
-            qjobs[t] = (AmxFlashHeadJob){ Q_h, K_pack_scratch, V_h, O_out, seq_len, num_heads, h, qb, qb + cnt, inv_sqrt_d };
+            qjobs[t] = (AmxFlashHeadJob){ Q_h, K_pack_scratch, V_h, topk_idx, O_out, seq_len, num_heads, h,
+                                          pad_cubes, topk_cubes, pin_start_tok, qb, qb + cnt, inv_sqrt_d, out_scale };
             qb += cnt;
         }
         for (int t = 1; t < nt_q; ++t) pthread_create(&threads[t], NULL, amx_flash_head_thread, &qjobs[t]);
         amx_flash_head_thread(&qjobs[0]);
         for (int t = 1; t < nt_q; ++t) pthread_join(threads[t], NULL);
     }
+}
+
+void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                             __fp16 *O_out, __fp16 *K_pack_scratch,
+                             uint32_t seq_len, uint32_t num_heads,
+                             uint32_t h_begin, uint32_t h_end,
+                             float inv_sqrt_d, float out_scale, int num_threads)
+{
+    h3_amx_flash_attn_sparse(Q_hm, K_hm, V_hm, NULL, O_out, K_pack_scratch,
+                             seq_len, num_heads, 0u, 0u, 0u, h_begin, h_end,
+                             inv_sqrt_d, out_scale, num_threads);
 }

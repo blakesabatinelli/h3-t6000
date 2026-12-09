@@ -61,3 +61,34 @@ caffeinate -i uv run --with torch --with diffusers --with accelerate --with toke
   --height 384 --width 640 --frames 124 --steps 4 --shift-v 6.0 --shift-a 3.0 --mode A --seed 42 \
   --out clip_w4.mp4
 ```
+
+## First / Last Frame Conditioning (`fl2va`) + Broadcast Mastering
+
+Start a clip from an image, end it on one, or both. `h3-t6000` runs MiniMax-H3's full `fl2va` conditioning stack:
+1. **Stage 0.5 Qwen3-VL Vision Tower** (`tools/extract_qwen3vl_vision.py`, `tools/h3_vision.py`): Prepends `<Picture i>: ` + vision block tokens with exact **3× DeepStack** injection after layers `0..2`, **3D interleaved mRoPE**, and per-row `--text-tags`.
+2. **Stage 2A + 2B Keyframe-Anchored 5-Slot Adaptive Hires**: Encodes keyframes into VAE latents held at `t = 0.999` and supports 2-stage DCT-II hires refinement (`384×640 → 576×960`) with GPU+Dual-AMX co-executed Audio/Keyframe-Exact Sparse FlashAttention-2 and dynamic ANE slice balancing.
+3. **Stage 4 Broadcast Super-Resolution & 10-Bit Mastering** (`tools/h3_upscale.py`): Pre-folded PyTorch MPS `SPAN2x` (`2xNomosUni_span_multijpg`, 4.3 MB) with motion-gated temporal anti-shimmer (`--upscale 1080p|4k`) + hardware Apple Silicon **10-bit HEVC Main10** (`--master hevc10`) or **10-bit 4:2:2 ProRes 422 HQ** (`--master prores`) + 48 kHz EBU R128 broadcast stereo.
+
+```bash
+# One-time extraction of Qwen3-VL vision weights (~1.1 GB FP16; shard cache auto-purged)
+uv run --with torch --with numpy --with safetensors --with huggingface_hub python3 tools/extract_qwen3vl_vision.py
+
+# Full on-device 1080p 10-bit broadcast render from a starting keyframe
+caffeinate -i uv run \
+  --with torch --with diffusers --with transformers --with accelerate --with tokenizers \
+  --with safetensors --with numpy --with pillow \
+  tools/h3_generate.py \
+  --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
+  --first-frame keyframes/start.png \
+  --dit models/minimax_h3_dit_w8_8step.h3m1 --steps 8 --shift-v 12.0 --sparse-pct 50 \
+  --height 640 --width 384 --frames 124 \
+  --hires-height 960 --hires-width 576 --hires-steps 2 --hires-strength 0.24 --hires-bg-strength 0.10 \
+  --upscale 1080p --master hevc10 --mode A --out shot_1080p.mp4
+```
+
+- `--first-frame` is stretched onto the canvas; `--last-frame` given together with it is cover-cropped (the released rule).
+- Needs the original VAE shards in `models/vae/` (the encoder lives there; the decoder-only pack is not enough).
+- See `PROMPTING_TEMPLATE.md` for ready-to-run templates covering T2VA, I2VA, FL2VA, dialogue, and ProRes mastering.
+
+Layout, rotary positions, row packing and noise mixing are checked against the diffusers implementation by
+`tools/parity/check_keyframe_layout.py`; fitting and encoding live in `tools/h3_keyframes.py`.

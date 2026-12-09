@@ -19,6 +19,7 @@ struct FlashAttnParams {
     float log_cube_size; // log(64.0) for compressed summary tail tokens
     uint  pin_start_tok; // queries >= pin_start_tok (audio + text!) run 100% DENSE!
     uint  head_offset;   // starting head index (enables GPU + Dual-AMX concurrent head split!)
+    float out_scale;     // Exact power-of-two downscale (e.g. 1/64 = 2^-6) to keep to_out overflow-free in FP16!
 };
 
 // ============================================================================
@@ -406,7 +407,7 @@ kernel void h3_flash_attn_dense(
     for (uint r = 0; r < 8u; ++r) {
         uint q_idx = q0 + r;
         if (q_idx < p.seq_len) {
-            float inv_l = 1.0f / max(row_l[r], 1e-30f);
+            float inv_l = p.out_scale / max(row_l[r], 1e-30f);
             threadgroup float4 *osrc = reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u);
             device half4       *odst = reinterpret_cast<device half4 *>(O + q_idx * out_stride + h * 128u);
             odst[lane] = half4(osrc[lane] * inv_l);
@@ -520,7 +521,7 @@ kernel void h3_flash_attn_nope32_sparse(
     for (uint r = 0; r < 8u; ++r) {
         uint q_idx = q0 + r;
         if (q_idx < p.seq_len) {
-            float inv_l = 1.0f / max(row_l[r], 1e-30f);
+            float inv_l = p.out_scale / max(row_l[r], 1e-30f);
             threadgroup float4 *osrc = reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u);
             device half4       *odst = reinterpret_cast<device half4 *>(O + q_idx * out_stride + h * 128u);
             odst[lane] = half4(osrc[lane] * inv_l);

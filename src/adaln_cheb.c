@@ -275,6 +275,61 @@ void h3_adaln_eval_block_quad(const H3TimeEmbedder *te,
     }
 }
 
+void h3_adaln_eval_block_penta(const H3TimeEmbedder *te,
+                               const H3AdaLnManifoldBasis *basis,
+                               const H3AdaLnChebBlock *blk,
+                               float t_video_fg, float t_audio, float t_video_bg, float t_kf,
+                               __fp16 *out_mod_6x5x5376)
+{
+    const uint32_t R = basis->rank;
+    const uint32_t D = basis->temb_dim;
+
+    float gamma_fg[H3_TIME_EMBED_DIM], gamma_a[H3_TIME_EMBED_DIM], gamma_bg[H3_TIME_EMBED_DIM], gamma_kf[H3_TIME_EMBED_DIM];
+    float c_fg[64], c_a[64], c_bg[64], c_kf[64];
+
+    h3_eval_silu_temb(te, t_video_fg, gamma_fg);
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)R, (int)D, 1.0f, basis->V_r, (int)D, gamma_fg, 1, 0.0f, c_fg, 1);
+
+    if (fabsf(t_audio - t_video_fg) < 1e-7f) memcpy(c_a, c_fg, R * sizeof(float));
+    else { h3_eval_silu_temb(te, t_audio, gamma_a); cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)R, (int)D, 1.0f, basis->V_r, (int)D, gamma_a, 1, 0.0f, c_a, 1); }
+
+    if (fabsf(t_video_bg - t_video_fg) < 1e-7f) memcpy(c_bg, c_fg, R * sizeof(float));
+    else { h3_eval_silu_temb(te, t_video_bg, gamma_bg); cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)R, (int)D, 1.0f, basis->V_r, (int)D, gamma_bg, 1, 0.0f, c_bg, 1); }
+
+    if (fabsf(t_kf - t_video_fg) < 1e-7f) memcpy(c_kf, c_fg, R * sizeof(float));
+    else { h3_eval_silu_temb(te, t_kf, gamma_kf); cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)R, (int)D, 1.0f, basis->V_r, (int)D, gamma_kf, 1, 0.0f, c_kf, 1); }
+
+    const uint32_t out_dim = blk->out_dim;
+    const int8_t *Bq = blk->B_q8;
+    const __fp16 *Bs = blk->B_scale;
+    const __fp16 *Bb = blk->bias;
+
+    for (uint32_t row = 0; row < out_dim; ++row) {
+        uint32_t mod   = row / (6u * H3_HIDDEN_SIZE);
+        uint32_t rem   = row % (6u * H3_HIDDEN_SIZE);
+        uint32_t param = rem / H3_HIDDEN_SIZE;
+        uint32_t dim   = rem % H3_HIDDEN_SIZE;
+
+        const float *c = (mod == 2u) ? c_a : c_fg;
+        const int8_t *br = Bq + (size_t)row * R;
+        float acc = 0.0f;
+        for (uint32_t r = 0; r < R; ++r) acc += (float)br[r] * c[r];
+        float val = acc * (float)Bs[row] + (float)Bb[row];
+        out_mod_6x5x5376[(size_t)(param * 5u + mod) * H3_HIDDEN_SIZE + dim] = (__fp16)val;
+
+        if (mod == 0u) {
+            float acc_bg = 0.0f, acc_kf = 0.0f;
+            for (uint32_t r = 0; r < R; ++r) {
+                float bv = (float)br[r];
+                acc_bg += bv * c_bg[r];
+                acc_kf += bv * c_kf[r];
+            }
+            out_mod_6x5x5376[(size_t)(param * 5u + 3u) * H3_HIDDEN_SIZE + dim] = (__fp16)(acc_bg * (float)Bs[row] + (float)Bb[row]);
+            out_mod_6x5x5376[(size_t)(param * 5u + 4u) * H3_HIDDEN_SIZE + dim] = (__fp16)(acc_kf * (float)Bs[row] + (float)Bb[row]);
+        }
+    }
+}
+
 void h3_adaln_free_basis(H3AdaLnManifoldBasis *basis) {
     free(basis->V_r);
     basis->V_r = NULL;

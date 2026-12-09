@@ -17,8 +17,18 @@ struct W4GemmDimsHost {
 };
 
 struct QwenNormParamsHost { uint32_t seq_len, hidden_size; float eps; };
-struct QwenRopeParamsHost { uint32_t seq_len, num_q_heads, num_kv_heads; float eps, rope_theta; };
+struct QwenRopeParamsHost { uint32_t seq_len, num_q_heads, num_kv_heads; float eps, rope_theta; uint32_t use_rope_table; };
 struct QwenAttnParamsHost { uint32_t seq_len, num_q_heads, num_kv_heads; float inv_sqrt_d; };
+
+#define H3VP_MAGIC 0x50563348u // 'H3VP'
+typedef struct {
+    uint32_t magic;
+    uint32_t seq_len;
+    uint32_t num_vis;
+    uint32_t num_deepstack;
+    uint32_t hidden_size;
+    uint32_t rope_half;
+} H3VisionPackHeader;
 
 static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char *name) {
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
@@ -64,13 +74,17 @@ static double phys_gib(void) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 5) {
-            fprintf(stderr, "Usage: %s <qwen3vl_50l.h3enc> <h3_kernels.metallib> <token_ids.bin> <out_embeds.bin>\n", argv[0]);
+            fprintf(stderr, "Usage: %s <qwen3vl_50l.h3enc> <h3_kernels.metallib> <token_ids.bin> <out_embeds.bin> [--vision-pack <pack.bin>]\n", argv[0]);
             return 1;
         }
-        const char *enc_path = argv[1];
+        const char *enc_path  = argv[1];
         const char *mlib_path = argv[2];
-        const char *tok_path = argv[3];
-        const char *out_path = argv[4];
+        const char *tok_path  = argv[3];
+        const char *out_path  = argv[4];
+        const char *vis_path  = NULL;
+        for (int i = 5; i < argc; ++i) {
+            if (strcmp(argv[i], "--vision-pack") == 0 && i + 1 < argc) vis_path = argv[++i];
+        }
 
         // 1. Read token_ids (int32 array)
         FILE *tf = fopen(tok_path, "rb");
@@ -79,10 +93,49 @@ int main(int argc, const char **argv) {
         long tbytes = ftell(tf);
         fseek(tf, 0, SEEK_SET);
         uint32_t seq_len = (uint32_t)(tbytes / 4L);
-        if (seq_len == 0 || seq_len > 4096u) { fprintf(stderr, "FATAL: invalid seq_len=%u\n", seq_len); fclose(tf); return 1; }
+        if (seq_len == 0 || seq_len > 8192u) { fprintf(stderr, "FATAL: invalid seq_len=%u\n", seq_len); fclose(tf); return 1; }
         int32_t *token_ids = (int32_t *)malloc((size_t)seq_len * 4u);
         if (fread(token_ids, 4u, seq_len, tf) != seq_len) { fprintf(stderr, "FATAL: short read on tokens\n"); return 1; }
         fclose(tf);
+
+        // Optional Qwen3-VL Vision Tower pack (image_embeds + 3x DeepStack + 3D interleaved mRoPE!)
+        H3VisionPackHeader vhdr = {};
+        uint32_t *vis_idx = NULL;
+        __fp16   *vis_img = NULL;
+        __fp16   *vis_ds  = NULL;
+        float    *vis_cos = NULL;
+        float    *vis_sin = NULL;
+        if (vis_path) {
+            FILE *vf = fopen(vis_path, "rb");
+            if (!vf) { fprintf(stderr, "FATAL: cannot open vision pack %s\n", vis_path); return 1; }
+            if (fread(&vhdr, sizeof(vhdr), 1u, vf) != 1u || vhdr.magic != H3VP_MAGIC ||
+                vhdr.seq_len != seq_len || vhdr.hidden_size != QWEN3_HIDDEN || vhdr.rope_half != 64u) {
+                fprintf(stderr, "FATAL: invalid vision pack header in %s (seq=%u vs %u)\n", vis_path, vhdr.seq_len, seq_len);
+                fclose(vf);
+                return 1;
+            }
+            if (vhdr.num_vis > 0u) {
+                vis_idx = (uint32_t *)malloc((size_t)vhdr.num_vis * sizeof(uint32_t));
+                vis_img = (__fp16   *)malloc((size_t)vhdr.num_vis * QWEN3_HIDDEN * sizeof(__fp16));
+                vis_ds  = (__fp16   *)malloc((size_t)vhdr.num_deepstack * vhdr.num_vis * QWEN3_HIDDEN * sizeof(__fp16));
+                if (fread(vis_idx, sizeof(uint32_t), vhdr.num_vis, vf) != vhdr.num_vis ||
+                    fread(vis_img, sizeof(__fp16), (size_t)vhdr.num_vis * QWEN3_HIDDEN, vf) != (size_t)vhdr.num_vis * QWEN3_HIDDEN ||
+                    fread(vis_ds,  sizeof(__fp16), (size_t)vhdr.num_deepstack * vhdr.num_vis * QWEN3_HIDDEN, vf) != (size_t)vhdr.num_deepstack * vhdr.num_vis * QWEN3_HIDDEN) {
+                    fprintf(stderr, "FATAL: short read on vision embeds in %s\n", vis_path);
+                    fclose(vf);
+                    return 1;
+                }
+            }
+            vis_cos = (float *)malloc((size_t)seq_len * 64u * sizeof(float));
+            vis_sin = (float *)malloc((size_t)seq_len * 64u * sizeof(float));
+            if (fread(vis_cos, sizeof(float), (size_t)seq_len * 64u, vf) != (size_t)seq_len * 64u ||
+                fread(vis_sin, sizeof(float), (size_t)seq_len * 64u, vf) != (size_t)seq_len * 64u) {
+                fprintf(stderr, "FATAL: short read on mRoPE tables in %s\n", vis_path);
+                fclose(vf);
+                return 1;
+            }
+            fclose(vf);
+        }
 
         // 2. Read .h3enc header & lazy pread() ONLY the seq_len rows of embed_tokens! (0 MiB table RAM!)
         int fd = open(enc_path, O_RDONLY);
@@ -122,6 +175,12 @@ int main(int argc, const char **argv) {
         id<MTLBuffer> bufSub  = [dev newBufferWithLength:(size_t)T_pad * QWEN3_HIDDEN * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufGate = [dev newBufferWithLength:(size_t)T_pad * QWEN3_FFN    * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufUp   = [dev newBufferWithLength:(size_t)T_pad * QWEN3_FFN    * 2u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufRopeCos = [dev newBufferWithLength:(size_t)seq_len * 64u * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufRopeSin = [dev newBufferWithLength:(size_t)seq_len * 64u * sizeof(float) options:MTLResourceStorageModeShared];
+        if (vis_cos && vis_sin) {
+            memcpy(bufRopeCos.contents, vis_cos, (size_t)seq_len * 64u * sizeof(float));
+            memcpy(bufRopeSin.contents, vis_sin, (size_t)seq_len * 64u * sizeof(float));
+        }
 
         memset(bufH.contents, 0, (size_t)T_pad * QWEN3_HIDDEN * 2u);
         for (uint32_t s = 0; s < seq_len; ++s) {
@@ -136,6 +195,19 @@ int main(int argc, const char **argv) {
             }
         }
         close(fd);
+
+        // Scatter Qwen3-VL vision tower embeddings into <|image_pad|> rows!
+        if (vis_img && vhdr.num_vis > 0u) {
+            __fp16 *hp = (__fp16 *)bufH.contents;
+            for (uint32_t v = 0; v < vhdr.num_vis; ++v) {
+                uint32_t row = vis_idx[v];
+                if (row < seq_len) {
+                    memcpy(hp + (size_t)row * QWEN3_HIDDEN,
+                           vis_img + (size_t)v * QWEN3_HIDDEN,
+                           QWEN3_HIDDEN * sizeof(__fp16));
+                }
+            }
+        }
 
         // 3. Setup 2-slot QD8 NVMe ring (2 x 261.6 MiB = 523 MiB RAM for all 50 layers!)
         id<MTLIOFileHandle> ioFile = [dev newIOFileHandleWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:enc_path]] error:&err];
@@ -194,14 +266,16 @@ int main(int argc, const char **argv) {
             encodeW4(enc, bufNorm, lb, L.off_k_w4, L.off_k_sc, bufK, QWEN3_HIDDEN, QWEN3_KV_DIM);
             encodeW4(enc, bufNorm, lb, L.off_v_w4, L.off_v_sc, bufV, QWEN3_HIDDEN, QWEN3_KV_DIM);
 
-            // 3. Per-head QK-RMSNorm + 1-D RoPE (theta = 5,000,000)
-            struct QwenRopeParamsHost rp = { seq_len, QWEN3_Q_HEADS, QWEN3_KV_HEADS, hdr.rms_eps, hdr.rope_theta };
+            // 3. Per-head QK-RMSNorm + 1-D RoPE or 3-D Interleaved mRoPE (theta = 5,000,000)
+            struct QwenRopeParamsHost rp = { seq_len, QWEN3_Q_HEADS, QWEN3_KV_HEADS, hdr.rms_eps, hdr.rope_theta, (vis_cos != NULL) ? 1u : 0u };
             [enc setComputePipelineState:psoQkRope];
-            [enc setBuffer:bufQ offset:0          atIndex:0];
-            [enc setBuffer:bufK offset:0          atIndex:1];
-            [enc setBuffer:lb   offset:L.off_q_norm atIndex:2];
-            [enc setBuffer:lb   offset:L.off_k_norm atIndex:3];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+            [enc setBuffer:bufQ       offset:0          atIndex:0];
+            [enc setBuffer:bufK       offset:0          atIndex:1];
+            [enc setBuffer:lb         offset:L.off_q_norm atIndex:2];
+            [enc setBuffer:lb         offset:L.off_k_norm atIndex:3];
+            [enc setBuffer:bufRopeCos offset:0          atIndex:4];
+            [enc setBuffer:bufRopeSin offset:0          atIndex:5];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(QWEN3_Q_HEADS, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             // 4. Causal GQA Attention (64:8)
@@ -252,6 +326,22 @@ int main(int argc, const char **argv) {
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+
+            // DeepStack visual feature injection after decoder layers 0, 1, 2 (exact Qwen3VLTextModel!)
+            if (vis_ds && l < vhdr.num_deepstack && vhdr.num_vis > 0u) {
+                __fp16 *hp = (__fp16 *)bufH.contents;
+                const __fp16 *ds_l = vis_ds + (size_t)l * vhdr.num_vis * QWEN3_HIDDEN;
+                for (uint32_t v = 0; v < vhdr.num_vis; ++v) {
+                    uint32_t row = vis_idx[v];
+                    if (row < seq_len) {
+                        __fp16 *dst = hp + (size_t)row * QWEN3_HIDDEN;
+                        const __fp16 *src = ds_l + (size_t)v * QWEN3_HIDDEN;
+                        for (uint32_t d = 0; d < QWEN3_HIDDEN; ++d) {
+                            dst[d] = (__fp16)((float)dst[d] + (float)src[d]);
+                        }
+                    }
+                }
+            }
         }
 
         double sec = h3_now_sec() - t0;
@@ -273,10 +363,11 @@ int main(int argc, const char **argv) {
         fclose(of);
         free(row_f32);
         free(token_ids);
+        free(vis_idx); free(vis_img); free(vis_ds); free(vis_cos); free(vis_sin);
 
         rms = sqrt(rms / (double)((size_t)seq_len * QWEN3_HIDDEN));
-        printf("[h3_qwen3_enc] Encoded %u tokens across 50L Qwen3-VL-32B in %.2f s (%.1f tok/s) | RSS=%.2f GiB | rms=%.3f\n",
-               seq_len, sec, (double)seq_len / sec, phys_gib(), rms);
+        printf("[h3_qwen3_enc] Encoded %u tokens (%u vis) across 50L Qwen3-VL-32B in %.2f s (%.1f tok/s) | RSS=%.2f GiB | rms=%.3f\n",
+               seq_len, vhdr.num_vis, sec, (double)seq_len / sec, phys_gib(), rms);
     }
     return 0;
 }
