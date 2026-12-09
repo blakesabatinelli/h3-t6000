@@ -18,6 +18,7 @@ struct FlashAttnParams {
     float inv_sqrt_d;    // 1 / sqrt(128)
     float log_cube_size; // log(64.0) for compressed summary tail tokens
     uint  pin_start_tok; // queries >= pin_start_tok (audio + text!) run 100% DENSE!
+    uint  head_offset;   // starting head index (enables GPU + Dual-AMX concurrent head split!)
 };
 
 // ============================================================================
@@ -138,21 +139,46 @@ kernel void h3_cube_pool_nope32_and_kv(
     const uint cnt = (s1 > s0) ? (s1 - s0) : 0u;
     const float inv = (cnt > 0u) ? (1.0f / float(cnt)) : 0.0f;
 
+    // Frontier 2: Rotation-Invariant Complex-Envelope Pooling for Fast-Spinning 3D MM-RoPE pairs!
+    // Fast pairs: t(f=0..3 -> d=0..3), h(f=0..4 -> d=16..20), w(f=0..4 -> d=32..36) paired with d+48!
+    const bool fast0 = (lane < 4u) || (lane >= 16u && lane < 21u);
+    const bool fast1_first  = (lane < 5u);                        // d = 32..36 (w f=0..4)
+    const bool fast1_second = (lane >= 16u && lane < 20u);        // d = 48..51 (t f=0..3 pair)
+    const bool fast2_second = (lane < 5u) || (lane >= 16u && lane < 21u); // d = 64..68, 80..84
+
     float qs0 = 0.0f, qs1 = 0.0f, qs2 = 0.0f, qs3 = 0.0f;
     float ks0 = 0.0f, ks1 = 0.0f, ks2 = 0.0f, ks3 = 0.0f;
     float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
+    float qm0 = 0.0f, km0 = 0.0f, qm1 = 0.0f, km1 = 0.0f;
 
     const uint h_base = h * p.seq_len * 128u;
     for (uint s = s0; s < s1; ++s) {
         const uint base = h_base + s * 128u;
-        qs0 += float(Q_hm[base + lane]);
-        qs1 += float(Q_hm[base + 32u + lane]);
-        qs2 += float(Q_hm[base + 64u + lane]);
-        qs3 += float(Q_hm[base + 96u + lane]);
-        ks0 += float(K_hm[base + lane]);
-        ks1 += float(K_hm[base + 32u + lane]);
-        ks2 += float(K_hm[base + 64u + lane]);
-        ks3 += float(K_hm[base + 96u + lane]);
+        float q0 = float(Q_hm[base + lane]);
+        float q1 = float(Q_hm[base + 32u + lane]);
+        float q2 = float(Q_hm[base + 64u + lane]);
+        float q3 = float(Q_hm[base + 96u + lane]);
+        float k0 = float(K_hm[base + lane]);
+        float k1 = float(K_hm[base + 32u + lane]);
+        float k2 = float(K_hm[base + 64u + lane]);
+        float k3 = float(K_hm[base + 96u + lane]);
+
+        qs0 += q0; qs1 += q1; qs2 += q2; qs3 += q3;
+        ks0 += k0; ks1 += k1; ks2 += k2; ks3 += k3;
+
+        if (fast0) {
+            float q0p = float(Q_hm[base + lane + 48u]);
+            float k0p = float(K_hm[base + lane + 48u]);
+            qm0 += sqrt(q0 * q0 + q0p * q0p);
+            km0 += sqrt(k0 * k0 + k0p * k0p);
+        }
+        if (fast1_first) {
+            float q1p = float(Q_hm[base + 32u + lane + 48u]);
+            float k1p = float(K_hm[base + 32u + lane + 48u]);
+            qm1 += sqrt(q1 * q1 + q1p * q1p);
+            km1 += sqrt(k1 * k1 + k1p * k1p);
+        }
+
         vs0 += float(V_hm[base + lane]);
         vs1 += float(V_hm[base + 32u + lane]);
         vs2 += float(V_hm[base + 64u + lane]);
@@ -163,21 +189,28 @@ kernel void h3_cube_pool_nope32_and_kv(
     ks0 *= inv; ks1 *= inv; ks2 *= inv; ks3 *= inv;
     vs0 *= inv; vs1 *= inv; vs2 *= inv; vs3 *= inv;
 
-    // Pack FULL 128-dim (RoPE-96 + NoPE-32) pooled cube vectors for Dual-AMX Scout!
+    // Scout vectors use complex envelope on fast RoPE pairs, exact mean on slow/NoPE!
+    float sq0 = fast0 ? (qm0 * inv) : qs0;
+    float sk0 = fast0 ? (km0 * inv) : ks0;
+    float sq1 = fast1_first ? (qm1 * inv) : (fast1_second ? 0.0f : qs1);
+    float sk1 = fast1_first ? (km1 * inv) : (fast1_second ? 0.0f : ks1);
+    float sq2 = fast2_second ? 0.0f : qs2;
+    float sk2 = fast2_second ? 0.0f : ks2;
+
     const uint mt = cube >> 5u;
     const uint mr = cube & 31u;
     const uint q_tile_base = (h * (p.num_cubes >> 5u) + mt) * 128u;
-    Q_nope_pack[(q_tile_base + lane)       * 32u + mr] = half(qs0);
-    Q_nope_pack[(q_tile_base + 32u + lane) * 32u + mr] = half(qs1);
-    Q_nope_pack[(q_tile_base + 64u + lane) * 32u + mr] = half(qs2);
+    Q_nope_pack[(q_tile_base + lane)       * 32u + mr] = half(sq0);
+    Q_nope_pack[(q_tile_base + 32u + lane) * 32u + mr] = half(sq1);
+    Q_nope_pack[(q_tile_base + 64u + lane) * 32u + mr] = half(sq2);
     Q_nope_pack[(q_tile_base + 96u + lane) * 32u + mr] = half(qs3);
 
     const uint nt = cube >> 6u;
     const uint nc = cube & 63u;
     const uint k_tile_base = (h * (p.num_cubes >> 6u) + nt) * 128u;
-    K_nope_pack[(k_tile_base + lane)       * 64u + nc] = half(ks0);
-    K_nope_pack[(k_tile_base + 32u + lane) * 64u + nc] = half(ks1);
-    K_nope_pack[(k_tile_base + 64u + lane) * 64u + nc] = half(ks2);
+    K_nope_pack[(k_tile_base + lane)       * 64u + nc] = half(sk0);
+    K_nope_pack[(k_tile_base + 32u + lane) * 64u + nc] = half(sk1);
+    K_nope_pack[(k_tile_base + 64u + lane) * 64u + nc] = half(sk2);
     K_nope_pack[(k_tile_base + 96u + lane) * 64u + nc] = half(ks3);
 
     const uint kv_base = (h * p.num_cubes + cube) * 128u;
@@ -332,7 +365,7 @@ kernel void h3_flash_attn_dense(
     uint  sgid                    [[simdgroup_index_in_threadgroup]],
     uint  lane                    [[thread_index_in_simdgroup]])
 {
-    const uint h  = tgid.x;
+    const uint h  = tgid.x + p.head_offset;
     const uint q0 = tgid.y * 16u + sgid * 8u;
     if (h >= p.num_heads || q0 >= p.seq_len) return;
 
@@ -399,7 +432,7 @@ kernel void h3_flash_attn_nope32_sparse(
     uint  sgid                        [[simdgroup_index_in_threadgroup]],
     uint  lane                        [[thread_index_in_simdgroup]])
 {
-    const uint h  = tgid.x;
+    const uint h  = tgid.x + p.head_offset;
     const uint q0 = tgid.y * 16u + sgid * 8u;
     if (h >= p.num_heads || q0 >= p.seq_len) return;
 

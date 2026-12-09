@@ -35,6 +35,7 @@ typedef struct {
     uint32_t num_steps;
     float    video_shift;
     float    audio_shift;
+    float    u_knots[65];    // Canonical u in [1.0 .. 0.0] (supports variational knots!)
     float    sigmas_v[65];   // [num_steps + 1], sigmas_v[0]=1.0, sigmas_v[num_steps]=0.0
     float    sigmas_a[65];   // [num_steps + 1]
 } H3DualSchedule;
@@ -61,7 +62,11 @@ typedef struct {
     float   *h8_prev;          // [seq_len * 64] strided 64-ch fingerprint (only 2.4 MB!)
 } H3TaylorCache;
 
-void h3_schedule_init(H3DualSchedule *sched, uint32_t num_steps, float video_shift, float audio_shift);
+void  h3_schedule_init(H3DualSchedule *sched, uint32_t num_steps, float video_shift, float audio_shift);
+void  h3_schedule_init_var(H3DualSchedule *sched, uint32_t num_steps, float video_shift, float audio_shift,
+                           float knot_gamma, float t_start);
+// Frontier 1: Exact singularity-free closed-form canonical-u IF-AB2-u curvature multiplier!
+float h3_if_ab2_u_coeff(float u_k, float u_next, float u_prev, float shift);
 
 // Build 3D Morton Z-order packed layout + exact 96-dim MM-RoPE tables
 // Set `coarse_2x2 = 1` for Nyquist Spectral Pyramid Steps 1-2 (midpoint (t, h+0.5, w+0.5) coords!)

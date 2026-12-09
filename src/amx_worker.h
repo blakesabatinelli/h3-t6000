@@ -36,7 +36,7 @@ void h3_amx_gemm_f16_acc32(const __fp16 *A_pack, const __fp16 *B, float *C_f32,
 void h3_accelerate_sgemm(const float *A, const float *B, float *C,
                          uint32_t M, uint32_t N, uint32_t K);
 
-// MiniMax-H3 NoPE-32 Semantic Block Scout (Zero GCD oversubscription: pure bare-metal AMX_FMA16!)
+// MiniMax-H3 NoPE-32 / Full-128d Semantic Block Scout (Zero GCD oversubscription: pure bare-metal AMX_FMA16!)
 // Pins local cube neighborhood (q-1, q, q+1) + all audio/text cubes [pin_start_cube..real_cubes),
 // and selects remaining Top-K strictly from real video cubes [0..pin_start_cube) (never padded cubes!).
 void h3_nope32_scout_amx(const __fp16 *Q_nope_pack, const __fp16 *K_nope_pack,
@@ -44,6 +44,15 @@ void h3_nope32_scout_amx(const __fp16 *Q_nope_pack, const __fp16 *K_nope_pack,
                          uint32_t H, uint32_t pad_cubes, uint32_t real_cubes,
                          uint32_t pin_start_cube, uint32_t topk,
                          int num_threads);
+
+// Bare-Metal 8-Thread Dual-AMX Exact Dense FlashAttention-2 (D=128, BQ=32, BK=64)
+//   Executes heads [h_begin .. h_end) concurrently alongside Metal GPU heads [0 .. h_begin)!
+//   K_pack_scratch must hold at least ((seq_len + 63)/64) * 128 * 64 * 2 bytes (1 head L2-hot!).
+void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                             __fp16 *O_out, __fp16 *K_pack_scratch,
+                             uint32_t seq_len, uint32_t num_heads,
+                             uint32_t h_begin, uint32_t h_end,
+                             float inv_sqrt_d, int num_threads);
 
 #ifdef __cplusplus
 }

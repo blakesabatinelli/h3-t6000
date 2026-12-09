@@ -322,3 +322,133 @@ kernel void h3_w4_dequant_slab_dual(
         B_amx[amx_base + (k0 + 24u + b) * 64u] = v3;
     }
 }
+
+// ============================================================================
+// Kernel 2E: Dual-Layout W8 (Symmetric Group-32 INT8) -> FP16 Slab Unpacker
+//   - Zero LUT, zero simd_shuffle: coalesced char4 -> half4 * scale!
+//   - Layout: B_w8[num_nt, total_kt, 8(word), 32(lane)] uint32 (each word = 4 int8 K-rows)
+// ============================================================================
+kernel void h3_w8_dequant_slab_dual(
+    device const uint32_t *B_w8     [[buffer(0)]],
+    device const half     *B_scales [[buffer(1)]],
+    device half           *B_gpu    [[buffer(2)]], // [K, N_slab] row-major
+    device half           *B_amx    [[buffer(3)]], // [N_slab/64, K, 64] AMX panels
+    constant W4GemmDims   &d        [[buffer(4)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    const uint n_tile = tgid.x;
+    const uint kt     = tgid.y;
+    if (n_tile * 32u >= d.N || kt >= d.num_k_tiles) return;
+
+    const uint stride_kt = (d.total_k_tiles > 0u) ? d.total_k_tiles : d.num_k_tiles;
+    const uint tile_idx  = n_tile * stride_kt + (d.kt_offset + kt);
+    const half scale     = B_scales[tile_idx * 32u + lane];
+    const device uint32_t *wp = B_w8 + tile_idx * 256u + lane;
+
+    const uint k0 = kt * 32u;
+    const uint c0 = n_tile * 32u + lane;
+    const uint N  = d.N;
+    const uint K  = d.K;
+
+    const uint amx_nt   = n_tile >> 1u;
+    const uint amx_col  = ((n_tile & 1u) << 5u) + lane;
+    const uint amx_base = amx_nt * K * 64u + amx_col;
+
+    #pragma unroll
+    for (uint w = 0; w < 8u; ++w) {
+        char4 q = as_type<char4>(wp[w * 32u]);
+        half4 v = half4(q) * scale;
+        const uint kr = k0 + w * 4u;
+        B_gpu[(kr + 0u) * N + c0] = v.x;
+        B_gpu[(kr + 1u) * N + c0] = v.y;
+        B_gpu[(kr + 2u) * N + c0] = v.z;
+        B_gpu[(kr + 3u) * N + c0] = v.w;
+
+        B_amx[amx_base + (kr + 0u) * 64u] = v.x;
+        B_amx[amx_base + (kr + 1u) * 64u] = v.y;
+        B_amx[amx_base + (kr + 2u) * 64u] = v.z;
+        B_amx[amx_base + (kr + 3u) * 64u] = v.w;
+    }
+}
+
+// ============================================================================
+// Kernel 2F: Direct W8 (Symmetric Group-32 INT8) 32x32 MMA GEMM (for Refiner!)
+// ============================================================================
+kernel void h3_w8_gemm_32x32(
+    device const half     *A        [[buffer(0)]],
+    device const uint32_t *B_w8     [[buffer(1)]],
+    device const half     *B_scales [[buffer(2)]],
+    device half           *C        [[buffer(3)]],
+    constant W4GemmDims   &d        [[buffer(4)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    const uint row0   = tgid.y * 32u;
+    const uint n_tile = tgid.x;
+    const uint col0   = n_tile * 32u;
+    if (row0 >= d.M || col0 >= d.N) return;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    threadgroup half Bs[32 * 32];
+    const uint K      = d.K;
+    const uint N      = d.N;
+    const uint num_kt = d.num_k_tiles;
+    const uint tile_row_base = n_tile * num_kt;
+
+    for (uint kt = 0; kt < num_kt; ++kt) {
+        const uint tile_idx = tile_row_base + kt;
+        const half scale    = B_scales[tile_idx * 32u + lane];
+        const device uint32_t *wp = B_w8 + tile_idx * 256u + lane;
+
+        #pragma unroll
+        for (uint w = 0; w < 8u; ++w) {
+            char4 q = as_type<char4>(wp[w * 32u]);
+            half4 v = half4(q) * scale;
+            const uint kr = w * 4u;
+            Bs[(kr + 0u) * 32u + lane] = v.x;
+            Bs[(kr + 1u) * 32u + lane] = v.y;
+            Bs[(kr + 2u) * 32u + lane] = v.z;
+            Bs[(kr + 3u) * 32u + lane] = v.w;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint k_base = kt * 32u;
+        #pragma unroll
+        for (uint k8 = 0; k8 < 32u; k8 += 8u) {
+            simdgroup_half8x8 a[4], b[4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                simdgroup_load(a[i], A + (row0 + i * 8u) * K + (k_base + k8), K);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(b[j], Bs + k8 * 32u + j * 8u, 32u);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *out_half = reinterpret_cast<threadgroup float *>(Bs);
+    for (uint half_i = 0; half_i < 2u; ++half_i) {
+        #pragma unroll
+        for (uint i = 0; i < 2u; ++i)
+            for (uint j = 0; j < 4u; ++j)
+                simdgroup_store(acc[half_i * 2u + i][j], out_half + (i * 8u) * 32u + (j * 8u), 32u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        uint r = lane >> 1u;
+        uint c = (lane & 1u) * 16u;
+        device half4 *dst = reinterpret_cast<device half4 *>(C + (row0 + half_i * 16u + r) * N + col0 + c);
+        const threadgroup float4 *src = reinterpret_cast<const threadgroup float4 *>(out_half + r * 32u + c);
+        dst[0] = half4(src[0]); dst[1] = half4(src[1]);
+        dst[2] = half4(src[2]); dst[3] = half4(src[3]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

@@ -8,12 +8,13 @@
 #import <Metal/Metal.h>
 
 typedef struct {
-    id<MTLBuffer> w4;     // [N/32, K/32, 4, 32] uint32
-    id<MTLBuffer> scales; // [N/32, K/32, 32] half
-    size_t        w4_off; // byte offset inside w4 buffer (for contiguous NVMe ring slots!)
-    size_t        sc_off; // byte offset inside scales buffer
+    id<MTLBuffer> w4;         // W4: [N/32, K/32, 4, 32] uint32 | W8: [N/32, K/32, 8, 32] uint32
+    id<MTLBuffer> scales;     // [N/32, K/32, 32] half
+    size_t        w4_off;     // byte offset inside w4 buffer (for contiguous NVMe ring slots!)
+    size_t        sc_off;     // byte offset inside scales buffer
     uint32_t      K;
     uint32_t      N;
+    uint32_t      quant_type; // 0/1 = W4 OrbitQuant, 2 = W8 Symmetric INT8
 } H3W4Linear;
 
 typedef struct {
@@ -40,10 +41,19 @@ typedef struct {
     double ms_rope_pool;
     double ms_nope_scout;
     double ms_attn;
+    double ms_attn_gpu;
+    double ms_attn_amx;
     double ms_out_proj;
     double ms_norm2;
     double ms_ffn_swiglu;
+    double ms_lin_gpu;
+    double ms_lin_amx;
+    double ms_lin_ane;
     double ms_total;
+    uint32_t attn_gpu_heads;
+    uint32_t lin_m_gpu;
+    uint32_t lin_m_ane;
+    uint32_t lin_m_amx;
     size_t peak_scratch_bytes;
 } H3BlockProfile;
 
@@ -55,6 +65,7 @@ typedef struct {
                      enableAne:(BOOL)enableAne;
 
 @property (nonatomic, readonly) BOOL aneActive;
+@property (nonatomic) uint32_t modSlots; // 3 (default: vid/txt/aud) or 4 (adaptive hires: fg/txt/aud/bg!)
 
 // Execute one complete MiniMaxH3TransformerBlock over packed sequence H[seq_len, 5376] (in-place)
 //   sparse_topk == 0  -> exact dense FlashAttention-2

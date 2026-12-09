@@ -23,6 +23,7 @@ H3M1_MAGIC = 0x314D3348
 H3M1_VERSION = 2
 H3M1_PAGE_ALIGN = 16384
 H3M1_QUANT_W4_ORBIT = 1
+H3M1_QUANT_W8_SYM = 2
 
 H3_HIDDEN = 5376
 H3_HEADS = 56
@@ -122,6 +123,22 @@ def quantize_pack_w4_orbit(W_kn: np.ndarray) -> tuple[bytes, bytes]:
     return packed.tobytes(), scales_f16.tobytes()
 
 
+def quantize_pack_w8_sym(W_kn: np.ndarray) -> tuple[bytes, bytes]:
+    """Symmetric group-32 INT8 packing -> [nt, kt, 8(word), 32(lane)] uint32 (4 int8 K-rows per word)."""
+    K, N = W_kn.shape
+    num_kt = K // 32
+    num_nt = N // 32
+    tiles = W_kn.reshape(num_kt, 32, num_nt, 32).transpose(2, 0, 1, 3)  # [nt, kt, 32(kr), 32(lane)]
+    amax = np.max(np.abs(tiles), axis=2)  # [nt, kt, 32(lane)]
+    scales_f16 = np.where(amax > 1e-12, amax / 127.0, 1.0).astype(np.float16)
+    inv_scale = 1.0 / np.maximum(scales_f16.astype(np.float32), 1e-7)
+    q = np.clip(np.rint(tiles * inv_scale[:, :, None, :]), -127, 127).astype(np.int8)
+    # Pack 4 consecutive K-rows into uint32 little-endian bytes for coalesced char4 loads per lane!
+    q_8x4 = q.reshape(num_nt, num_kt, 8, 4, 32).transpose(0, 1, 2, 4, 3).copy()  # [nt, kt, 8, 32, 4] int8
+    packed_u32 = q_8x4.view(np.uint32).reshape(num_nt, num_kt, 8, 32)
+    return packed_u32.tobytes(), scales_f16.tobytes()
+
+
 def compute_globals_layout(adaln_rank: int) -> tuple[dict, int]:
     cur = 0
     G = {}
@@ -152,11 +169,15 @@ def compute_globals_layout(adaln_rank: int) -> tuple[dict, int]:
     return G, align_up(cur, H3M1_PAGE_ALIGN)
 
 
-def compute_block_layout(adaln_rank: int) -> tuple[dict, int]:
+def compute_block_layout(adaln_rank: int, quant_mode: int = H3M1_QUANT_W4_ORBIT) -> tuple[dict, int]:
     cur = 0
-    qkv_w4 = (H3_HIDDEN * H3_ATTN_DIM) // 2
+    if quant_mode == H3M1_QUANT_W8_SYM:
+        qkv_w4 = H3_HIDDEN * H3_ATTN_DIM
+        ffn_w4 = H3_HIDDEN * H3_FFN_DIM
+    else:
+        qkv_w4 = (H3_HIDDEN * H3_ATTN_DIM) // 2
+        ffn_w4 = (H3_HIDDEN * H3_FFN_DIM) // 2
     qkv_sc = (H3_HIDDEN * H3_ATTN_DIM // 32) * 2
-    ffn_w4 = (H3_HIDDEN * H3_FFN_DIM) // 2
     ffn_sc = (H3_HIDDEN * H3_FFN_DIM // 32) * 2
     L = {}
     for name, w4s, scs in [
@@ -248,11 +269,13 @@ def download_file_curl(url: str, dst: str) -> None:
 
 
 def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | None,
-                   cache_dir: str, adaln_rank: int = 16) -> None:
+                   cache_dir: str, adaln_rank: int = 16, quant_mode: int = H3M1_QUANT_W4_ORBIT,
+                   lora_alpha_override: float | None = None) -> None:
     """
     Stream-downloads shards from HF (at most 2 raw shards on disk = ~9.4 GiB peak!),
-    merges optional LightX2V Turbo LoRA, packs globals + 2 refiner + 50 DiT blocks,
-    and deletes each shard immediately once consumed. Fully resumable!
+    merges optional LightX2V Turbo LoRA (with per-layer alpha + AdaLN/norm_out support!),
+    collapses 13B AdaLN via Chebyshev-SVD, packs globals + 2 refiner + 50 DiT blocks in
+    W4 OrbitQuant or W8 symmetric INT8, and deletes each shard immediately once consumed.
     """
     os.makedirs(cache_dir, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -263,9 +286,8 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
     with open(idx_path) as f:
         weight_map: dict[str, str] = json.load(f)["weight_map"]
 
-    # Load Turbo LoRA into RAM (~1.3 GiB -> ~2.6 GiB float32? Keep as BF16/numpy raw and decode per key!)
     lora_info = {}
-    lora_scale = 1.0
+    default_alpha = 8.0
     lora_path = turbo_lora
     if lora_path:
         with open(lora_path, "rb") as lf:
@@ -273,13 +295,14 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
             lhdr = json.loads(lf.read(n))
             lmeta = lhdr.pop("__metadata__", {})
             ldata_start = 8 + n
-            alpha = float(lmeta.get("alpha", "8"))
-            # Determine rank from first lora_A
-            sample_a = next(k for k in lhdr if "lora_A" in k)
-            lrank = int(lhdr[sample_a]["shape"][0])
-            lora_scale = alpha / float(lrank)
+            default_alpha = float(lora_alpha_override if lora_alpha_override is not None else lmeta.get("alpha", "8"))
+            per_layer_alphas = sum(1 for k in lhdr if k.endswith(".alpha"))
             lora_info = (lhdr, ldata_start)
-            print(f"[pack_h3m1] Turbo LoRA ready: {os.path.basename(lora_path)} (rank={lrank}, alpha={alpha}, scale={lora_scale})", flush=True)
+            print(
+                f"[pack_h3m1] Turbo LoRA ready: {os.path.basename(lora_path)} "
+                f"(per_layer_alphas={per_layer_alphas}, default_alpha={default_alpha})",
+                flush=True,
+            )
 
     def load_lora_delta(base_key: str) -> np.ndarray | None:
         if not lora_path:
@@ -296,12 +319,23 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
                 off0, off1 = info["data_offsets"]
                 lf.seek(lstart + off0)
                 raw = lf.read(off1 - off0)
-                if info["dtype"] == "BF16":
+                dt = info["dtype"]
+                if dt == "BF16":
                     return (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(info["shape"])
+                if dt == "F16":
+                    return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(info["shape"])
                 return np.frombuffer(raw, dtype=np.float32).reshape(info["shape"])
             A = rd(ak)
             B = rd(bk)
-        return (B @ A) * lora_scale
+            alk = f"{stem}.alpha"
+            if lora_alpha_override is not None:
+                alpha_val = float(lora_alpha_override)
+            elif alk in lhdr:
+                alpha_val = float(rd(alk).reshape(-1)[0])
+            else:
+                alpha_val = default_alpha
+        scale = alpha_val / float(A.shape[0])
+        return (B @ A) * scale
 
     # Shard manager: downloads on demand, keeps at most 2 lazy file handles on disk (<1.5 GiB RAM!)
     loaded_shards: dict[str, LazySafetensors] = {}
@@ -327,9 +361,10 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
                     print(f"[cleanup] Removed consumed shard {sh}", flush=True)
 
     G, size_globals = compute_globals_layout(adaln_rank)
-    L, blk_bytes = compute_block_layout(adaln_rank)
+    L, blk_bytes = compute_block_layout(adaln_rank, quant_mode)
     num_layers = 50
     num_refiner = 2
+    use_hadamard = 1 if quant_mode == H3M1_QUANT_W4_ORBIT else 0
 
     off_globals = H3M1_PAGE_ALIGN
     off_refiner = off_globals + size_globals
@@ -340,7 +375,7 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
         "<14I6Q16f",
         H3M1_MAGIC, H3M1_VERSION, num_layers, num_layers, num_refiner,
         H3_HIDDEN, H3_HEADS, H3_HEAD_DIM, H3_FFN_DIM,
-        adaln_rank, H3M1_QUANT_W4_ORBIT, 1, (0x1 if turbo_lora else 0x0), 0,
+        adaln_rank, quant_mode, use_hadamard, (0x1 if turbo_lora else 0x0), 0,
         off_globals, size_globals, off_refiner, off_blocks, blk_bytes, total_file,
         *LLOYD_MAX_4BIT.tolist(),
     )
@@ -431,7 +466,12 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
             put_g("ctx_emb_b", get_tensor("context_embedder.bias"), np.float16)
             put_g("refiner_final_norm", get_tensor("token_refiner.final_norm.weight"), np.float16)
             put_g("norm_out_norm", get_tensor("norm_out.norm.weight"), np.float16)
-            put_g("norm_out_lin_w", get_tensor("norm_out.linear.weight"), np.float16)
+            norm_out_w = get_tensor("norm_out.linear.weight")
+            norm_out_delta = load_lora_delta("norm_out.linear.weight")
+            if norm_out_delta is not None:
+                norm_out_w = norm_out_w + norm_out_delta
+                print(f"[pack_h3m1] Merged LoRA into norm_out.linear (delta std={np.std(norm_out_delta):.5f})", flush=True)
+            put_g("norm_out_lin_w", norm_out_w, np.float16)
             put_g("norm_out_lin_b", get_tensor("norm_out.linear.bias"), np.float16)
             put_g("proj_out_w", get_tensor("proj_out.weight"), np.float32)
             put_g("proj_out_b", get_tensor("proj_out.bias"), np.float32)
@@ -460,18 +500,24 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
                     W = W + delta
                 return W
 
+            def pack_matrix(W_kn: np.ndarray, do_rpbh: bool) -> tuple[bytes, bytes]:
+                if use_hadamard and do_rpbh:
+                    W_kn = apply_rpbh_32(W_kn, signs)
+                if quant_mode == H3M1_QUANT_W8_SYM:
+                    return quantize_pack_w8_sym(W_kn)
+                return quantize_pack_w4_orbit(W_kn)
+
             for tag, kname in [
                 ("to_q", f"{prefix}.attn.to_q.weight"),
                 ("to_k", f"{prefix}.attn.to_k.weight"),
                 ("to_v", f"{prefix}.attn.to_v.weight"),
             ]:
-                W = apply_rpbh_32(get_w(kname).T, signs)
-                w4_b, sc_b = quantize_pack_w4_orbit(W)
+                w4_b, sc_b = pack_matrix(get_w(kname).T, True)
                 blk_buf[L[f"{tag}_w4"]:L[f"{tag}_w4"] + len(w4_b)] = w4_b
                 blk_buf[L[f"{tag}_sc"]:L[f"{tag}_sc"] + len(sc_b)] = sc_b
 
             W_out = get_w(f"{prefix}.attn.to_out.0.weight").T
-            w4_b, sc_b = quantize_pack_w4_orbit(W_out)
+            w4_b, sc_b = pack_matrix(W_out, False)
             blk_buf[L["to_out_w4"]:L["to_out_w4"] + len(w4_b)] = w4_b
             blk_buf[L["to_out_sc"]:L["to_out_sc"] + len(sc_b)] = sc_b
 
@@ -479,12 +525,12 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
             W_gu = get_w(f"{prefix}.ff.net.0.proj.weight")
             W_up, W_gate = np.split(W_gu, 2, axis=0)
             for tag, W_m in [("ff_gate", W_gate.T), ("ff_up", W_up.T)]:
-                w4_b, sc_b = quantize_pack_w4_orbit(apply_rpbh_32(W_m, signs))
+                w4_b, sc_b = pack_matrix(W_m, True)
                 blk_buf[L[f"{tag}_w4"]:L[f"{tag}_w4"] + len(w4_b)] = w4_b
                 blk_buf[L[f"{tag}_sc"]:L[f"{tag}_sc"] + len(sc_b)] = sc_b
 
             W_dn = get_w(f"{prefix}.ff.net.2.weight").T
-            w4_b, sc_b = quantize_pack_w4_orbit(W_dn)
+            w4_b, sc_b = pack_matrix(W_dn, False)
             blk_buf[L["ff_down_w4"]:L["ff_down_w4"] + len(w4_b)] = w4_b
             blk_buf[L["ff_down_sc"]:L["ff_down_sc"] + len(sc_b)] = sc_b
 
@@ -498,7 +544,7 @@ def stream_pack_hf(repo: str, subfolder: str, out_path: str, turbo_lora: str | N
             blk_buf[L["rpbh_signs"]:L["rpbh_signs"] + len(sb)] = sb
 
             if has_adaln:
-                W_ada = get_tensor(f"{prefix}.adaln_proj.linear.weight")
+                W_ada = get_w(f"{prefix}.adaln_proj.linear.weight")
                 b_ada = get_tensor(f"{prefix}.adaln_proj.linear.bias")
                 B_f32 = W_ada @ V_r.T
                 amax = np.max(np.abs(B_f32), axis=1)
@@ -538,11 +584,14 @@ def main():
     ap.add_argument("--turbo-lora", type=str, default=None)
     ap.add_argument("--cache-dir", type=str, default="models/_tmp_dit")
     ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--quant", type=str, default="w4", choices=["w4", "w8"], help="Weight quantization: w4 (OrbitQuant) or w8 (Symmetric INT8)")
+    ap.add_argument("--lora-alpha", type=float, default=None, help="Optional override for LoRA alpha")
     ap.add_argument("--out", type=str, required=True)
     args = ap.parse_args()
 
+    qmode = H3M1_QUANT_W8_SYM if args.quant == "w8" else H3M1_QUANT_W4_ORBIT
     if args.stream_hf:
-        stream_pack_hf(args.repo, args.subfolder, args.out, args.turbo_lora, args.cache_dir, args.rank)
+        stream_pack_hf(args.repo, args.subfolder, args.out, args.turbo_lora, args.cache_dir, args.rank, qmode, args.lora_alpha)
     else:
         ap.error("Specify --stream-hf")
 

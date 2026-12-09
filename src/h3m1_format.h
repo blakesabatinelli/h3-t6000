@@ -17,6 +17,7 @@
 #define H3M1_VERSION        2u
 #define H3M1_PAGE_ALIGN     16384ULL
 #define H3M1_QUANT_W4_ORBIT 1u
+#define H3M1_QUANT_W8_SYM   2u
 
 #define H3_VIDEO_PATCH_DIM  96u          // 24 * 1 * 2 * 2
 #define H3_AUDIO_CHANNELS   32u
@@ -102,13 +103,17 @@ typedef struct {
     uint64_t total_block_bytes;// 16 KB page-aligned!
 } H3M1BlockLayout;
 
-static inline H3M1BlockLayout h3m1_compute_block_layout(uint32_t adaln_rank) {
+static inline H3M1BlockLayout h3m1_compute_block_layout_q(uint32_t adaln_rank, uint32_t quant_type) {
     H3M1BlockLayout L;
     memset(&L, 0, sizeof(L));
     uint64_t cur = 0;
-    const uint64_t qkv_w4 = ((uint64_t)H3_HIDDEN_SIZE * H3_ATTN_INNER_DIM) / 2ULL;
+    const uint64_t qkv_w4 = (quant_type == H3M1_QUANT_W8_SYM)
+                          ? ((uint64_t)H3_HIDDEN_SIZE * H3_ATTN_INNER_DIM)
+                          : (((uint64_t)H3_HIDDEN_SIZE * H3_ATTN_INNER_DIM) / 2ULL);
     const uint64_t qkv_sc = ((uint64_t)H3_HIDDEN_SIZE * H3_ATTN_INNER_DIM / 32ULL) * 2ULL;
-    const uint64_t ffn_w4 = ((uint64_t)H3_HIDDEN_SIZE * H3_FFN_DIM) / 2ULL;
+    const uint64_t ffn_w4 = (quant_type == H3M1_QUANT_W8_SYM)
+                          ? ((uint64_t)H3_HIDDEN_SIZE * H3_FFN_DIM)
+                          : (((uint64_t)H3_HIDDEN_SIZE * H3_FFN_DIM) / 2ULL);
     const uint64_t ffn_sc = ((uint64_t)H3_HIDDEN_SIZE * H3_FFN_DIM / 32ULL) * 2ULL;
 
     L.off_to_q_w4    = cur; cur = h3m1_align_up(cur + qkv_w4, 128ULL);
@@ -140,6 +145,10 @@ static inline H3M1BlockLayout h3m1_compute_block_layout(uint32_t adaln_rank) {
 
     L.total_block_bytes = h3m1_align_up(cur, H3M1_PAGE_ALIGN);
     return L;
+}
+
+static inline H3M1BlockLayout h3m1_compute_block_layout(uint32_t adaln_rank) {
+    return h3m1_compute_block_layout_q(adaln_rank, H3M1_QUANT_W4_ORBIT);
 }
 
 typedef struct {

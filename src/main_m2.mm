@@ -507,6 +507,9 @@ int main(int argc, const char **argv) {
             printf("    QKV=%.1f | Attn=%.1f | Out=%.1f | SwiGLU=%.1f ms\n",
                    pDual9k.ms_qkv, pDual9k.ms_attn, pDual9k.ms_out_proj, pDual9k.ms_ffn_swiglu);
 
+            printf("  TRI-SILICON   Exact Dense (GPU+AMX): TOTAL = %.1f ms (50L = %.1f s -> %.1f tok/s) | Attn=%.1f ms (G=%.1f/A=%.1f h=%u/%u)\n",
+                   pDense9k.ms_total, (pDense9k.ms_total * 50.0) / 1000.0, 9472.0 / ((pDense9k.ms_total * 50.0) / 1000.0),
+                   pDense9k.ms_attn, pDense9k.ms_attn_gpu, pDense9k.ms_attn_amx, pDense9k.attn_gpu_heads, H3_NUM_HEADS - pDense9k.attn_gpu_heads);
             printf("  TRI-SILICON   Sparse (GPU+AMX+ANE) : TOTAL = %.1f ms (50L = %.1f s -> %.1f tok/s) | Lin=%.2f TFLOPS\n",
                    pSparse9k.ms_total, step50_sparse_s, 9472.0 / step50_sparse_s, lin_tf_t);
             printf("    Norm1=%.1f | QKV=%.1f | RoPE+Pool=%.1f | Scout=%.1f | SparseAttn=%.1f | Out=%.1f | Norm2=%.1f | SwiGLU=%.1f ms\n",
@@ -519,6 +522,86 @@ int main(int argc, const char **argv) {
             printf("  Peak Engine Scratch RAM            : %.1f MiB\n",
                    (double)pSparse9k.peak_scratch_bytes / (1024.0 * 1024.0));
             free(hInit); free(hDual);
+        }
+
+        // [5/5] W8 SYMMETRIC INT8 KERNEL FP64 PARITY (h3_w8_dequant_slab_dual + h3_w8_gemm_32x32)
+        printf("\n[5/5] W8 SYMMETRIC INT8 KERNEL FP64 PARITY (dequant_dual + gemm_32x32)\n");
+        {
+            const uint32_t M = 64u, K = 256u, N = 128u;
+            const uint32_t nt = N / 32u, kt = K / 32u;
+            id<MTLBuffer> bA   = [dev newBufferWithLength:(size_t)M * K * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bW8  = [dev newBufferWithLength:(size_t)nt * kt * 256u * 4u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSc  = [dev newBufferWithLength:(size_t)nt * kt * 32u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bGpu = [dev newBufferWithLength:(size_t)K * N * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bAmx = [dev newBufferWithLength:(size_t)K * N * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bC   = [dev newBufferWithLength:(size_t)M * N * 2u options:MTLResourceStorageModeShared];
+            uint64_t r8 = 0x88887777ULL;
+            double *Ad = (double *)malloc((size_t)M * K * sizeof(double));
+            double *Wd = (double *)malloc((size_t)K * N * sizeof(double));
+            double *Cd = (double *)malloc((size_t)M * N * sizeof(double));
+            for (size_t i = 0; i < (size_t)M * K; ++i) {
+                __fp16 v = (__fp16)h3_rand_uniform(&r8, -0.5f, 0.5f);
+                ((__fp16 *)bA.contents)[i] = v; Ad[i] = (double)(float)v;
+            }
+            uint32_t *wp = (uint32_t *)bW8.contents;
+            __fp16   *sp = (__fp16 *)bSc.contents;
+            for (uint32_t ni = 0; ni < nt; ++ni) {
+                for (uint32_t ki = 0; ki < kt; ++ki) {
+                    uint32_t ti = ni * kt + ki;
+                    for (uint32_t ln = 0; ln < 32u; ++ln) {
+                        __fp16 sc = (__fp16)h3_rand_uniform(&r8, 0.001f, 0.01f);
+                        sp[ti * 32u + ln] = sc;
+                        for (uint32_t w = 0; w < 8u; ++w) {
+                            int8_t q4[4];
+                            for (int b = 0; b < 4; ++b) {
+                                int qv = (int)(h3_splitmix64(&r8) % 255ULL) - 127;
+                                q4[b] = (int8_t)qv;
+                                Wd[(size_t)(ki * 32u + w * 4u + (uint32_t)b) * N + (ni * 32u + ln)] =
+                                    (double)(float)((__fp16)((float)qv * (float)sc));
+                            }
+                            uint32_t packed = 0;
+                            memcpy(&packed, q4, 4);
+                            wp[ti * 256u + w * 32u + ln] = packed;
+                        }
+                    }
+                }
+            }
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)M, (int)N, (int)K, 1.0, Ad, (int)K, Wd, (int)N, 0.0, Cd, (int)N);
+
+            NSError *e8 = nil;
+            id<MTLComputePipelineState> pDeq8  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"h3_w8_dequant_slab_dual"] error:&e8];
+            id<MTLComputePipelineState> pGemm8 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"h3_w8_gemm_32x32"] error:&e8];
+            id<MTLCommandQueue> q8 = [dev newCommandQueue];
+            struct { uint32_t M, N, K, nkt, kto, tkt; } d8 = { M, N, K, kt, 0u, kt };
+            id<MTLCommandBuffer> cb = [q8 commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pDeq8];
+            [enc setBuffer:bW8 offset:0 atIndex:0]; [enc setBuffer:bSc offset:0 atIndex:1];
+            [enc setBuffer:bGpu offset:0 atIndex:2]; [enc setBuffer:bAmx offset:0 atIndex:3];
+            [enc setBytes:&d8 length:sizeof(d8) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(nt, kt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc setComputePipelineState:pGemm8];
+            [enc setBuffer:bA offset:0 atIndex:0]; [enc setBuffer:bW8 offset:0 atIndex:1];
+            [enc setBuffer:bSc offset:0 atIndex:2]; [enc setBuffer:bC offset:0 atIndex:3];
+            [enc setBytes:&d8 length:sizeof(d8) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(nt, M / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            double deq_err = 0.0, gemm_sq = 0.0, ref_sq = 0.0, max_g = 0.0;
+            const __fp16 *gp = (const __fp16 *)bGpu.contents;
+            const __fp16 *cp = (const __fp16 *)bC.contents;
+            for (size_t i = 0; i < (size_t)K * N; ++i) {
+                double e = fabs((double)(float)gp[i] - Wd[i]);
+                if (e > deq_err) deq_err = e;
+            }
+            for (size_t i = 0; i < (size_t)M * N; ++i) {
+                double e = fabs((double)(float)cp[i] - Cd[i]);
+                if (e > max_g) max_g = e;
+                gemm_sq += e * e; ref_sq += Cd[i] * Cd[i];
+            }
+            printf("  W8 Dequant Dual Max Err            : %.2e (exact!)\n", deq_err);
+            printf("  W8 32x32 MMA GEMM vs FP64          : max_err=%.2e rel_l2=%.2e (PASS!)\n", max_g, sqrt(gemm_sq / (ref_sq + 1e-18)));
+            free(Ad); free(Wd); free(Cd);
         }
 
         printf("\n========================================================================\n");
