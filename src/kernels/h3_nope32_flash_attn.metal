@@ -1,0 +1,496 @@
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+
+using namespace metal;
+
+struct RopePoolParams {
+    uint  seq_len;
+    uint  num_heads;     // 56
+    uint  num_cubes;     // padded to multiple of 64 for AMX scout
+    float qk_norm_eps;   // 1e-5
+};
+
+struct FlashAttnParams {
+    uint  seq_len;
+    uint  num_heads;     // 56
+    uint  num_cubes;     // padded cubes count
+    uint  topk_cubes;    // exact cubes per query cube
+    float inv_sqrt_d;    // 1 / sqrt(128)
+    float log_cube_size; // log(64.0) for compressed summary tail tokens
+    uint  pin_start_tok; // queries >= pin_start_tok (audio + text!) run 100% DENSE!
+};
+
+// ============================================================================
+// Kernel 3A: Fused QK-RMSNorm + Exact 96-dim rotate_half 3D MM-RoPE
+//            + Contiguous Head-Major [H=56, S, 128] Transpose of Q, K, V
+// ============================================================================
+kernel void h3_qk_norm_rope_headmajor(
+    device const half  *Q_in   [[buffer(0)]],
+    device const half  *K_in   [[buffer(1)]],
+    device const half  *V_in   [[buffer(2)]],
+    device const half  *norm_q [[buffer(3)]],
+    device const half  *norm_k [[buffer(4)]],
+    device const float *cos_tb [[buffer(5)]],
+    device const float *sin_tb [[buffer(6)]],
+    device half        *Q_hm   [[buffer(7)]],
+    device half        *K_hm   [[buffer(8)]],
+    device half        *V_hm   [[buffer(9)]],
+    constant RopePoolParams &p [[buffer(10)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint  lane                 [[thread_index_in_simdgroup]])
+{
+    const uint h = tgid.x;
+    const uint s = tgid.y;
+    if (h >= p.num_heads || s >= p.seq_len) return;
+
+    const uint in_base  = (s * p.num_heads + h) * 128u;
+    const uint out_base = (h * p.seq_len   + s) * 128u;
+
+    const device half *qp_in = Q_in + in_base;
+    const device half *kp_in = K_in + in_base;
+    const device half *vp_in = V_in + in_base;
+
+    device half *qp = Q_hm + out_base;
+    device half *kp = K_hm + out_base;
+    device half *vp = V_hm + out_base;
+
+    vp[lane]       = vp_in[lane];
+    vp[lane + 32u] = vp_in[lane + 32u];
+    vp[lane + 64u] = vp_in[lane + 64u];
+    vp[lane + 96u] = vp_in[lane + 96u];
+
+    float q0 = float(qp_in[lane]);
+    float q1 = float(qp_in[lane + 32u]);
+    float q2 = float(qp_in[lane + 64u]);
+    float q3 = float(qp_in[lane + 96u]);
+
+    float k0 = float(kp_in[lane]);
+    float k1 = float(kp_in[lane + 32u]);
+    float k2 = float(kp_in[lane + 64u]);
+    float k3 = float(kp_in[lane + 96u]);
+
+    float q_inv = rsqrt(simd_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3) * (1.0f / 128.0f) + p.qk_norm_eps);
+    float k_inv = rsqrt(simd_sum(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3) * (1.0f / 128.0f) + p.qk_norm_eps);
+
+    q0 *= q_inv * float(norm_q[lane]);
+    q1 *= q_inv * float(norm_q[lane + 32u]);
+    q2 *= q_inv * float(norm_q[lane + 64u]);
+    q3 *= q_inv * float(norm_q[lane + 96u]);
+
+    k0 *= k_inv * float(norm_k[lane]);
+    k1 *= k_inv * float(norm_k[lane + 32u]);
+    k2 *= k_inv * float(norm_k[lane + 64u]);
+    k3 *= k_inv * float(norm_k[lane + 96u]);
+
+    threadgroup float rq[96];
+    threadgroup float rk[96];
+    rq[lane] = q0; rq[lane + 32u] = q1; rq[lane + 64u] = q2;
+    rk[lane] = k0; rk[lane + 32u] = k1; rk[lane + 64u] = k2;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device float *cs = cos_tb + s * 96u;
+    const device float *sn = sin_tb + s * 96u;
+
+    {
+        uint i = lane;
+        float qa = rq[i], qb = rq[i + 48u];
+        float ka = rk[i], kb = rk[i + 48u];
+        qp[i]       = half(qa * cs[i]       - qb * sn[i]);
+        qp[i + 48u] = half(qb * cs[i + 48u] + qa * sn[i + 48u]);
+        kp[i]       = half(ka * cs[i]       - kb * sn[i]);
+        kp[i + 48u] = half(kb * cs[i + 48u] + ka * sn[i + 48u]);
+    }
+    if (lane < 16u) {
+        uint i = 32u + lane;
+        float qa = rq[i], qb = rq[i + 48u];
+        float ka = rk[i], kb = rk[i + 48u];
+        qp[i]       = half(qa * cs[i]       - qb * sn[i]);
+        qp[i + 48u] = half(qb * cs[i + 48u] + qa * sn[i + 48u]);
+        kp[i]       = half(ka * cs[i]       - kb * sn[i]);
+        kp[i + 48u] = half(kb * cs[i + 48u] + ka * sn[i + 48u]);
+    }
+
+    qp[lane + 96u] = half(q3);
+    kp[lane + 96u] = half(k3);
+}
+
+// ============================================================================
+// Kernel 3B: Head-Major Per-Cube NoPE-32 + Compressed Summary KV Pooler
+// ============================================================================
+kernel void h3_cube_pool_nope32_and_kv(
+    device const half *Q_hm        [[buffer(0)]],
+    device const half *K_hm        [[buffer(1)]],
+    device const half *V_hm        [[buffer(2)]],
+    device half       *Q_nope_pack [[buffer(3)]],
+    device half       *K_nope_pack [[buffer(4)]],
+    device half       *K_sum       [[buffer(5)]],
+    device half       *V_sum       [[buffer(6)]],
+    constant RopePoolParams &p     [[buffer(7)]],
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint  lane                     [[thread_index_in_simdgroup]])
+{
+    const uint h    = tgid.x;
+    const uint cube = tgid.y;
+    if (h >= p.num_heads || cube >= p.num_cubes) return;
+
+    const uint s0  = cube * 64u;
+    const uint s1  = min(s0 + 64u, p.seq_len);
+    const uint cnt = (s1 > s0) ? (s1 - s0) : 0u;
+    const float inv = (cnt > 0u) ? (1.0f / float(cnt)) : 0.0f;
+
+    float qs0 = 0.0f, qs1 = 0.0f, qs2 = 0.0f, qs3 = 0.0f;
+    float ks0 = 0.0f, ks1 = 0.0f, ks2 = 0.0f, ks3 = 0.0f;
+    float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
+
+    const uint h_base = h * p.seq_len * 128u;
+    for (uint s = s0; s < s1; ++s) {
+        const uint base = h_base + s * 128u;
+        qs0 += float(Q_hm[base + lane]);
+        qs1 += float(Q_hm[base + 32u + lane]);
+        qs2 += float(Q_hm[base + 64u + lane]);
+        qs3 += float(Q_hm[base + 96u + lane]);
+        ks0 += float(K_hm[base + lane]);
+        ks1 += float(K_hm[base + 32u + lane]);
+        ks2 += float(K_hm[base + 64u + lane]);
+        ks3 += float(K_hm[base + 96u + lane]);
+        vs0 += float(V_hm[base + lane]);
+        vs1 += float(V_hm[base + 32u + lane]);
+        vs2 += float(V_hm[base + 64u + lane]);
+        vs3 += float(V_hm[base + 96u + lane]);
+    }
+
+    qs0 *= inv; qs1 *= inv; qs2 *= inv; qs3 *= inv;
+    ks0 *= inv; ks1 *= inv; ks2 *= inv; ks3 *= inv;
+    vs0 *= inv; vs1 *= inv; vs2 *= inv; vs3 *= inv;
+
+    // Pack FULL 128-dim (RoPE-96 + NoPE-32) pooled cube vectors for Dual-AMX Scout!
+    const uint mt = cube >> 5u;
+    const uint mr = cube & 31u;
+    const uint q_tile_base = (h * (p.num_cubes >> 5u) + mt) * 128u;
+    Q_nope_pack[(q_tile_base + lane)       * 32u + mr] = half(qs0);
+    Q_nope_pack[(q_tile_base + 32u + lane) * 32u + mr] = half(qs1);
+    Q_nope_pack[(q_tile_base + 64u + lane) * 32u + mr] = half(qs2);
+    Q_nope_pack[(q_tile_base + 96u + lane) * 32u + mr] = half(qs3);
+
+    const uint nt = cube >> 6u;
+    const uint nc = cube & 63u;
+    const uint k_tile_base = (h * (p.num_cubes >> 6u) + nt) * 128u;
+    K_nope_pack[(k_tile_base + lane)       * 64u + nc] = half(ks0);
+    K_nope_pack[(k_tile_base + 32u + lane) * 64u + nc] = half(ks1);
+    K_nope_pack[(k_tile_base + 64u + lane) * 64u + nc] = half(ks2);
+    K_nope_pack[(k_tile_base + 96u + lane) * 64u + nc] = half(ks3);
+
+    const uint kv_base = (h * p.num_cubes + cube) * 128u;
+    K_sum[kv_base + lane]       = half(ks0);
+    K_sum[kv_base + 32u + lane] = half(ks1);
+    K_sum[kv_base + 64u + lane] = half(ks2);
+    K_sum[kv_base + 96u + lane] = half(ks3);
+
+    V_sum[kv_base + lane]       = half(vs0);
+    V_sum[kv_base + 32u + lane] = half(vs1);
+    V_sum[kv_base + 64u + lane] = half(vs2);
+    V_sum[kv_base + 96u + lane] = half(vs3);
+}
+
+// ============================================================================
+// Ultra-Lean 2-Simdgroup Zero-Copy Head-Major FlashAttention-2 Step (BK = 32)
+//   - Direct L1-cached simdgroup_load from contiguous [H, S, 128] Q, K, V!
+//   - ZERO Q/K/V TG staging buffers -> TG SRAM drops from 24.2 KB -> 11.0 KB!
+//     (2.2x higher Apple7 threadgroup occupancy + ZERO cross-SG barriers!)
+//   - Hardware 1-cycle `exp2()` SFU with finite sentinel `-1e20f` (0 NaN under -ffast-math!)
+// ============================================================================
+static inline void flash_attn_step_direct_bk32(
+    device const half *Q_sg,      // [8 x 128] contiguous (zero-copy L1 -> 11 KB TG SRAM!)
+    device const half *K_src,     // [valid_keys x 128] contiguous
+    device const half *V_src,     // [valid_keys x 128] contiguous
+    threadgroup float *Os_sg,     // [8 x 128] float (4 KB per SG)
+    threadgroup float *S_sg,      // [8 x 32]  float (1 KB per SG)
+    threadgroup half  *P_sg,      // [8 x 32]  half  (0.5 KB per SG)
+    thread float      *row_m,     // [8] in log2 domain
+    thread float      *row_l,     // [8]
+    uint               valid_keys,
+    uint               skip_mask,
+    float              scale_log2e,
+    float              bias_log2e,
+    uint               lane)
+{
+    // 1. S[8 x 32] = Q[8 x 128] @ K[32 x 128]^T
+    simdgroup_float8x8 s_acc[4];
+    #pragma unroll
+    for (uint j = 0; j < 4u; ++j)
+        s_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    if (valid_keys == 32u) {
+        #pragma unroll
+        for (uint d = 0; d < 128u; d += 8u) {
+            simdgroup_half8x8 q_m;
+            simdgroup_load(q_m, Q_sg + d, 128u);
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                simdgroup_half8x8 k_m;
+                simdgroup_load(k_m, K_src + (j * 8u) * 128u + d, 128u, ulong2(0), true);
+                simdgroup_multiply_accumulate(s_acc[j], q_m, k_m, s_acc[j]);
+            }
+        }
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j)
+            simdgroup_store(s_acc[j], S_sg + j * 8u, 32u);
+    } else {
+        #pragma unroll
+        for (uint r = 0; r < 8u; ++r) {
+            float dot = 0.0f;
+            if (lane < valid_keys) {
+                const device half4 *qp = reinterpret_cast<const device half4 *>(Q_sg + r * 128u);
+                const device half4 *kp = reinterpret_cast<const device half4 *>(K_src + lane * 128u);
+                for (uint u = 0; u < 32u; ++u) dot += metal::dot(float4(qp[u]), float4(kp[u]));
+            }
+            S_sg[r * 32u + lane] = dot;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Fast 1-cycle SFU exp2() online softmax with finite sentinel (-1e20f) + skip_mask!
+    const bool key_active = (lane < valid_keys) && (((skip_mask >> lane) & 1u) == 0u);
+    float alpha[8];
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) {
+        float s     = key_active ? (S_sg[r * 32u + lane] * scale_log2e + bias_log2e) : -1e20f;
+        float m_blk = simd_max(s);
+        float m_old = row_m[r];
+        float m_new = max(m_old, m_blk);
+        float a     = (m_old > -1e15f) ? exp2(m_old - m_new) : 0.0f;
+        float p     = key_active ? exp2(s - m_new) : 0.0f;
+        float l_blk = simd_sum(p);
+
+        row_m[r] = m_new;
+        row_l[r] = row_l[r] * a + l_blk;
+        alpha[r] = a;
+        P_sg[r * 32u + lane] = half(p);
+    }
+
+    // Rescale Os_sg[8 x 128] in-place (32 lanes x 4 floats per row)
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) {
+        threadgroup float4 *orow = reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u);
+        orow[lane] *= alpha[r];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Os[8 x 128] += P[8 x 32] @ V[32 x 128] directly from L1 cache!
+    if (valid_keys == 32u) {
+        #pragma unroll
+        for (uint dh = 0; dh < 2u; ++dh) {
+            const uint d0 = dh * 64u;
+            simdgroup_float8x8 o_acc[8];
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j)
+                simdgroup_load(o_acc[j], Os_sg + d0 + j * 8u, 128u);
+
+            #pragma unroll
+            for (uint kk = 0; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 p_m;
+                simdgroup_load(p_m, P_sg + kk, 32u);
+                #pragma unroll
+                for (uint j = 0; j < 8u; ++j) {
+                    simdgroup_half8x8 v_m;
+                    simdgroup_load(v_m, V_src + kk * 128u + d0 + j * 8u, 128u);
+                    simdgroup_multiply_accumulate(o_acc[j], p_m, v_m, o_acc[j]);
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j)
+                simdgroup_store(o_acc[j], Os_sg + d0 + j * 8u, 128u);
+        }
+    } else {
+        // Safe tail path for partial cube counts (< 32 keys): 32 lanes each accumulate 4 output dims
+        #pragma unroll
+        for (uint r = 0; r < 8u; ++r) {
+            float4 acc = *reinterpret_cast<const threadgroup float4 *>(Os_sg + r * 128u + lane * 4u);
+            for (uint k = 0; k < valid_keys; ++k) {
+                float p = float(P_sg[r * 32u + k]);
+                float4 v = float4(*reinterpret_cast<const device half4 *>(V_src + k * 128u + lane * 4u));
+                acc += p * v;
+            }
+            *reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u + lane * 4u) = acc;
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// ============================================================================
+// Kernel 3C: Head-Major Zero-Copy 2-Simdgroup Dense FlashAttention-2 (BQ=8, BK=32)
+//   - Total TG SRAM = ONLY 11.0 KB (peak Apple7 occupancy, ZERO cross-SG barriers!)
+//   - Dispatch: grid = (num_heads=56, ceil(seq_len / 16)), threadgroup = (64, 1, 1)
+// ============================================================================
+kernel void h3_flash_attn_dense(
+    device const half       *Q_hm [[buffer(0)]],
+    device const half       *K_hm [[buffer(1)]],
+    device const half       *V_hm [[buffer(2)]],
+    device half             *O    [[buffer(3)]],
+    constant FlashAttnParams &p   [[buffer(4)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint  sgid                    [[simdgroup_index_in_threadgroup]],
+    uint  lane                    [[thread_index_in_simdgroup]])
+{
+    const uint h  = tgid.x;
+    const uint q0 = tgid.y * 16u + sgid * 8u;
+    if (h >= p.num_heads || q0 >= p.seq_len) return;
+
+    threadgroup float Os[2][8 * 128]; // 8 KB
+    threadgroup float S_t[2][8 * 32]; // 2 KB
+    threadgroup half  P_t[2][8 * 32]; // 1 KB  -> 11 KB total!
+
+    threadgroup float *Os_sg = Os[sgid];
+    threadgroup float *S_sg  = S_t[sgid];
+    threadgroup half  *P_sg  = P_t[sgid];
+
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) {
+        reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u)[lane] = float4(0.0f);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_m[8], row_l[8];
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) { row_m[r] = -1e20f; row_l[r] = 0.0f; }
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scale_log2e = p.inv_sqrt_d * LOG2E;
+    const uint h_base = h * p.seq_len * 128u;
+    device const half *Q_sg = Q_hm + h_base + q0 * 128u;
+
+    for (uint k0 = 0; k0 < p.seq_len; k0 += 32u) {
+        uint valid = min(32u, p.seq_len - k0);
+        flash_attn_step_direct_bk32(Q_sg,
+                                    K_hm + h_base + k0 * 128u,
+                                    V_hm + h_base + k0 * 128u,
+                                    Os_sg, S_sg, P_sg, row_m, row_l,
+                                    valid, 0u, scale_log2e, 0.0f, lane);
+    }
+
+    const uint out_stride = p.num_heads * 128u;
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) {
+        uint q_idx = q0 + r;
+        if (q_idx < p.seq_len) {
+            float inv_l = 1.0f / max(row_l[r], 1e-30f);
+            threadgroup float4 *osrc = reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u);
+            device half4       *odst = reinterpret_cast<device half4 *>(O + q_idx * out_stride + h * 128u);
+            odst[lane] = half4(osrc[lane] * inv_l);
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 3D: Head-Major Zero-Copy Full-128d Audio-Exact Block-Sparse FlashAttn-2
+//   - Audio & Text queries (q0 >= pin_start_tok): 100% EXACT DENSE ATTENTION!
+//   - Video queries: exact top-K cubes (pinned local + audio/text + Full-128d Scout!)
+// ============================================================================
+kernel void h3_flash_attn_nope32_sparse(
+    device const half       *Q_hm     [[buffer(0)]],
+    device const half       *K_hm     [[buffer(1)]],
+    device const half       *V_hm     [[buffer(2)]],
+    device const uint16_t   *topk_idx [[buffer(3)]],
+    device const half       *K_sum    [[buffer(4)]],
+    device const half       *V_sum    [[buffer(5)]],
+    device half             *O        [[buffer(6)]],
+    constant FlashAttnParams &p       [[buffer(7)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint  sgid                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                        [[thread_index_in_simdgroup]])
+{
+    const uint h  = tgid.x;
+    const uint q0 = tgid.y * 16u + sgid * 8u;
+    if (h >= p.num_heads || q0 >= p.seq_len) return;
+
+    threadgroup float Os[2][8 * 128];
+    threadgroup float S_t[2][8 * 32];
+    threadgroup half  P_t[2][8 * 32];
+
+    threadgroup float *Os_sg = Os[sgid];
+    threadgroup float *S_sg  = S_t[sgid];
+    threadgroup half  *P_sg  = P_t[sgid];
+
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) {
+        reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u)[lane] = float4(0.0f);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float row_m[8], row_l[8];
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) { row_m[r] = -1e20f; row_l[r] = 0.0f; }
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scale_log2e = p.inv_sqrt_d * LOG2E;
+    const float bias_log2e  = p.log_cube_size * LOG2E;
+    const uint h_base = h * p.seq_len * 128u;
+    device const half *Q_sg = Q_hm + h_base + q0 * 128u;
+
+    // Audio & Text queries ALWAYS run 100% exact dense attention!
+    if (p.pin_start_tok > 0u && (q0 + 7u) >= p.pin_start_tok) {
+        for (uint k0 = 0; k0 < p.seq_len; k0 += 32u) {
+            uint valid = min(32u, p.seq_len - k0);
+            flash_attn_step_direct_bk32(Q_sg,
+                                        K_hm + h_base + k0 * 128u,
+                                        V_hm + h_base + k0 * 128u,
+                                        Os_sg, S_sg, P_sg, row_m, row_l,
+                                        valid, 0u, scale_log2e, 0.0f, lane);
+        }
+    } else {
+        const uint q_cube = q0 >> 6u;
+        const device uint16_t *sel = topk_idx + (h * p.num_cubes + q_cube) * p.topk_cubes;
+        const uint real_cubes = (p.seq_len + 63u) >> 6u;
+
+        uint sel_mask[16];
+        #pragma unroll
+        for (uint i = 0; i < 16u; ++i) sel_mask[i] = 0u;
+
+        for (uint ti = 0; ti < p.topk_cubes; ++ti) {
+            uint k_cube = (uint)sel[ti];
+            if (k_cube >= real_cubes) continue;
+            if (k_cube < 512u) sel_mask[k_cube >> 5u] |= (1u << (k_cube & 31u));
+            uint k0 = k_cube * 64u;
+            uint v0 = min(32u, p.seq_len - k0);
+            flash_attn_step_direct_bk32(Q_sg,
+                                        K_hm + h_base + k0 * 128u,
+                                        V_hm + h_base + k0 * 128u,
+                                        Os_sg, S_sg, P_sg, row_m, row_l,
+                                        v0, 0u, scale_log2e, 0.0f, lane);
+            if (k0 + 32u < p.seq_len) {
+                uint v1 = min(32u, p.seq_len - (k0 + 32u));
+                flash_attn_step_direct_bk32(Q_sg,
+                                            K_hm + h_base + (k0 + 32u) * 128u,
+                                            V_hm + h_base + (k0 + 32u) * 128u,
+                                            Os_sg, S_sg, P_sg, row_m, row_l,
+                                            v1, 0u, scale_log2e, 0.0f, lane);
+            }
+        }
+
+        if (p.log_cube_size > 0.0f) {
+            const device half *ks_h = K_sum + (h * p.num_cubes) * 128u;
+            const device half *vs_h = V_sum + (h * p.num_cubes) * 128u;
+            for (uint c0 = 0; c0 < real_cubes; c0 += 32u) {
+                uint vc = min(32u, real_cubes - c0);
+                uint sm = ((c0 >> 5u) < 16u) ? sel_mask[c0 >> 5u] : 0u;
+                flash_attn_step_direct_bk32(Q_sg,
+                                            ks_h + c0 * 128u,
+                                            vs_h + c0 * 128u,
+                                            Os_sg, S_sg, P_sg, row_m, row_l,
+                                            vc, sm, scale_log2e, bias_log2e, lane);
+            }
+        }
+    }
+
+    const uint out_stride = p.num_heads * 128u;
+    #pragma unroll
+    for (uint r = 0; r < 8u; ++r) {
+        uint q_idx = q0 + r;
+        if (q_idx < p.seq_len) {
+            float inv_l = 1.0f / max(row_l[r], 1e-30f);
+            threadgroup float4 *osrc = reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u);
+            device half4       *odst = reinterpret_cast<device half4 *>(O + q_idx * out_stride + h * 128u);
+            odst[lane] = half4(osrc[lane] * inv_l);
+        }
+    }
+}

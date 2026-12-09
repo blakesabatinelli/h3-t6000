@@ -1,0 +1,77 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+#include "adaln_cheb.h"
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+
+typedef struct {
+    id<MTLBuffer> w4;     // [N/32, K/32, 4, 32] uint32
+    id<MTLBuffer> scales; // [N/32, K/32, 32] half
+    size_t        w4_off; // byte offset inside w4 buffer (for contiguous NVMe ring slots!)
+    size_t        sc_off; // byte offset inside scales buffer
+    uint32_t      K;
+    uint32_t      N;
+} H3W4Linear;
+
+typedef struct {
+    H3W4Linear to_q;      // 5376 -> 7168
+    H3W4Linear to_k;      // 5376 -> 7168
+    H3W4Linear to_v;      // 5376 -> 7168
+    H3W4Linear to_out;    // 7168 -> 5376
+    H3W4Linear ff_gate;   // 5376 -> 14336
+    H3W4Linear ff_up;     // 5376 -> 14336
+    H3W4Linear ff_down;   // 14336 -> 5376
+
+    id<MTLBuffer> norm1_w;    size_t norm1_off;
+    id<MTLBuffer> norm2_w;    size_t norm2_off;
+    id<MTLBuffer> norm_q;     size_t norm_q_off;
+    id<MTLBuffer> norm_k;     size_t norm_k_off;
+    id<MTLBuffer> rpbh_signs; size_t signs_off;
+    H3AdaLnChebBlock adaln;
+} H3BlockWeights;
+
+typedef struct {
+    double ms_adaln;
+    double ms_norm1;
+    double ms_qkv;
+    double ms_rope_pool;
+    double ms_nope_scout;
+    double ms_attn;
+    double ms_out_proj;
+    double ms_norm2;
+    double ms_ffn_swiglu;
+    double ms_total;
+    size_t peak_scratch_bytes;
+} H3BlockProfile;
+
+@interface H3BlockEngine : NSObject
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                       library:(id<MTLLibrary>)library
+                     maxSeqLen:(uint32_t)maxSeqLen
+                     enableAne:(BOOL)enableAne;
+
+@property (nonatomic, readonly) BOOL aneActive;
+
+// Execute one complete MiniMaxH3TransformerBlock over packed sequence H[seq_len, 5376] (in-place)
+//   sparse_topk == 0  -> exact dense FlashAttention-2
+//   sparse_topk >  0  -> NoPE-32 Dual-AMX Scout + Block-Sparse FlashAttention-2 (+ Spark summary tail)
+//   apply_hadamard    -> 1 for OrbitQuant RPBH, 0 for raw FP16/unrotated parity testing
+- (H3BlockProfile)runBlock:(const H3BlockWeights *)weights
+              hiddenStates:(id<MTLBuffer>)bufH
+              adalnModBuf:(id<MTLBuffer>)bufMod6x3 // [6 * 3 * 5376] half from h3_adaln_eval_block
+                 adalnIdx:(id<MTLBuffer>)bufAdalnIdx // [seq_len] uint8
+                   ropeCos:(id<MTLBuffer>)bufCos     // [seq_len, 96] float
+                   ropeSin:(id<MTLBuffer>)bufSin     // [seq_len, 96] float
+                    seqLen:(uint32_t)seqLen          // padded multiple of 64 for GEMM tiling
+               validSeqLen:(uint32_t)validSeqLen     // exact unpadded token count for attention (0 -> seqLen)
+              pinStartCube:(uint32_t)pinStartCube    // cubes [pinStartCube..realCubes) always pinned (audio+text!)
+                sparseTopK:(uint32_t)sparseTopK
+              useSummaryKV:(BOOL)useSummaryKV
+             applyHadamard:(BOOL)applyHadamard;
+
+@end
+#endif

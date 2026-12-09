@@ -1,0 +1,50 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Pack row-major A[M, K] (fp16) into AMX tile layout A_pack[M/32, K, 32] (fp16)
+void h3_amx_pack_a_f16(const __fp16 *A, __fp16 *A_pack, uint32_t M, uint32_t K);
+
+// Pack row-major B[K, N] (fp16) into L1D-contiguous AMX panels B_pack[N/64, K, 64] (fp16)
+void h3_amx_pack_b_f16(const __fp16 *B, __fp16 *B_pack, uint32_t K, uint32_t N);
+
+// Bare-metal Dual-Cluster AMX_FMA16 GEMM on row-major B (FP16 accumulate, 32x64 tiles)
+void h3_amx_gemm_f16(const __fp16 *A_pack, const __fp16 *B, __fp16 *C,
+                     uint32_t M, uint32_t N, uint32_t K, int num_threads);
+
+// Bare-metal Dual-Cluster AMX_FMA16 GEMM on L1D-packed B_pack[N/64, K, 64] (100% sequential 128B loads!)
+void h3_amx_gemm_f16_packed(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *C,
+                            uint32_t M, uint32_t N, uint32_t K, int num_threads);
+
+// K-Chunked FP16->FP32 AMX_FMA16 GEMM on packed B_pack[N/64, K, 64] with output row stride ldC:
+//   Runs 512-step chunks at full 5 TFLOPS FP16 speed, then flushes each 32x64 tile
+//   into an L1D-resident FP32 NEON accumulator -> ~4.8 TFLOPS with ~10x lower error!
+void h3_amx_gemm_f16_kchunk(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *C,
+                            uint32_t M, uint32_t N, uint32_t K, uint32_t ldC,
+                            int accumulate, int num_threads);
+
+// Bare-metal Dual-Cluster AMX_FMA16 GEMM (FP32 accumulate via bit 62 + STZI, 32x32 tiles)
+void h3_amx_gemm_f16_acc32(const __fp16 *A_pack, const __fp16 *B, float *C_f32,
+                           uint32_t M, uint32_t N, uint32_t K, int num_threads);
+
+// Accelerate cblas_sgemm reference (FP32 AMX via Apple vecLib)
+void h3_accelerate_sgemm(const float *A, const float *B, float *C,
+                         uint32_t M, uint32_t N, uint32_t K);
+
+// MiniMax-H3 NoPE-32 Semantic Block Scout (Zero GCD oversubscription: pure bare-metal AMX_FMA16!)
+// Pins local cube neighborhood (q-1, q, q+1) + all audio/text cubes [pin_start_cube..real_cubes),
+// and selects remaining Top-K strictly from real video cubes [0..pin_start_cube) (never padded cubes!).
+void h3_nope32_scout_amx(const __fp16 *Q_nope_pack, const __fp16 *K_nope_pack,
+                         __fp16 *scores_scratch, uint16_t *topk_idx,
+                         uint32_t H, uint32_t pad_cubes, uint32_t real_cubes,
+                         uint32_t pin_start_cube, uint32_t topk,
+                         int num_threads);
+
+#ifdef __cplusplus
+}
+#endif

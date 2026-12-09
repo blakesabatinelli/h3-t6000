@@ -1,0 +1,206 @@
+#include <metal_stdlib>
+
+using namespace metal;
+
+struct QwenNormParams {
+    uint  seq_len;
+    uint  hidden_size; // 5120
+    float eps;         // 1e-6
+};
+
+struct QwenRopeParams {
+    uint  seq_len;
+    uint  num_q_heads;  // 64
+    uint  num_kv_heads; // 8
+    float eps;          // 1e-6
+    float rope_theta;   // 5000000.0
+};
+
+struct QwenAttnParams {
+    uint  seq_len;
+    uint  num_q_heads;  // 64
+    uint  num_kv_heads; // 8
+    float inv_sqrt_d;   // 1 / sqrt(128)
+};
+
+// ============================================================================
+// 1. Qwen3 RMSNorm: y = x * rsqrt(mean(x^2) + eps) * weight
+//    Dispatch: grid = (seq_len, 1, 1), threadgroup = (128, 1, 1)
+// ============================================================================
+kernel void qwen3_rmsnorm(
+    device const half       *x      [[buffer(0)]], // [T, 5120]
+    device const half       *weight [[buffer(1)]], // [5120]
+    device half             *y      [[buffer(2)]], // [T, 5120]
+    constant QwenNormParams &p      [[buffer(3)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint sgid                       [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    if (tgid >= p.seq_len) return;
+    const uint D = p.hidden_size;
+    const device half *xr = x + tgid * D;
+    device half       *yr = y + tgid * D;
+
+    float sq = 0.0f;
+    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+        float v = float(xr[(blk << 5u) + lane]);
+        sq += v * v;
+    }
+    float sg_sq = simd_sum(sq);
+    threadgroup float tg_sq[4];
+    if (lane == 0u) tg_sq[sgid] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv = rsqrt((tg_sq[0] + tg_sq[1] + tg_sq[2] + tg_sq[3]) / float(D) + p.eps);
+    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+        uint c = (blk << 5u) + lane;
+        yr[c] = half(float(xr[c]) * inv * float(weight[c]));
+    }
+}
+
+// ============================================================================
+// 2. Qwen3 Per-Head QK-RMSNorm + Full 128-dim rotate_half(64) 1-D RoPE (theta=5e6)
+//    Dispatch: grid = (num_q_heads=64, seq_len, 1), threadgroup = (32, 1, 1)
+// ============================================================================
+kernel void qwen3_qk_norm_rope(
+    device half             *Q      [[buffer(0)]], // [T, 64, 128] in-place
+    device half             *K      [[buffer(1)]], // [T, 8,  128] in-place
+    device const half       *q_norm [[buffer(2)]], // [128]
+    device const half       *k_norm [[buffer(3)]], // [128]
+    constant QwenRopeParams &p      [[buffer(4)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    const uint h = tgid.x;
+    const uint s = tgid.y;
+    if (h >= p.num_q_heads || s >= p.seq_len) return;
+
+    // Helper lambda-equivalent: normalize + rotate 128-dim head in 512 B TG SRAM
+    threadgroup float buf[128];
+
+    // Q head h
+    {
+        device half *qp = Q + (s * p.num_q_heads + h) * 128u;
+        float v0 = float(qp[lane]);
+        float v1 = float(qp[lane + 32u]);
+        float v2 = float(qp[lane + 64u]);
+        float v3 = float(qp[lane + 96u]);
+        float inv = rsqrt(simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3) * (1.0f / 128.0f) + p.eps);
+
+        buf[lane]       = v0 * inv * float(q_norm[lane]);
+        buf[lane + 32u] = v1 * inv * float(q_norm[lane + 32u]);
+        buf[lane + 64u] = v2 * inv * float(q_norm[lane + 64u]);
+        buf[lane + 96u] = v3 * inv * float(q_norm[lane + 96u]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // rotate_half(64): pair (i, i+64) for i = 0..63 (2 pairs per lane!)
+        #pragma unroll
+        for (uint pass = 0; pass < 2u; ++pass) {
+            uint i = pass * 32u + lane; // 0..63
+            float inv_freq = 1.0f / pow(p.rope_theta, float(2u * i) / 128.0f);
+            float ang = float(s) * inv_freq;
+            float c = cos(ang), sn = sin(ang);
+            float a = buf[i], b = buf[i + 64u];
+            qp[i]       = half(a * c - b * sn);
+            qp[i + 64u] = half(b * c + a * sn);
+        }
+    }
+
+    // K head h (only for h < num_kv_heads = 8)
+    if (h < p.num_kv_heads) {
+        device half *kp = K + (s * p.num_kv_heads + h) * 128u;
+        float v0 = float(kp[lane]);
+        float v1 = float(kp[lane + 32u]);
+        float v2 = float(kp[lane + 64u]);
+        float v3 = float(kp[lane + 96u]);
+        float inv = rsqrt(simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3) * (1.0f / 128.0f) + p.eps);
+
+        buf[lane]       = v0 * inv * float(k_norm[lane]);
+        buf[lane + 32u] = v1 * inv * float(k_norm[lane + 32u]);
+        buf[lane + 64u] = v2 * inv * float(k_norm[lane + 64u]);
+        buf[lane + 96u] = v3 * inv * float(k_norm[lane + 96u]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint pass = 0; pass < 2u; ++pass) {
+            uint i = pass * 32u + lane;
+            float inv_freq = 1.0f / pow(p.rope_theta, float(2u * i) / 128.0f);
+            float ang = float(s) * inv_freq;
+            float c = cos(ang), sn = sin(ang);
+            float a = buf[i], b = buf[i + 64u];
+            kp[i]       = half(a * c - b * sn);
+            kp[i + 64u] = half(b * c + a * sn);
+        }
+    }
+}
+
+// ============================================================================
+// 3. Qwen3 Causal GQA Attention (64 Q heads : 8 KV heads, dh=128, online softmax)
+//    Optimized for prompt lengths T <= 2048: 1 simdgroup (32 lanes) per (q_head, q_pos).
+//    Each lane owns 4 dims of the 128-dim head!
+// ============================================================================
+kernel void qwen3_causal_gqa_attn(
+    device const half       *Q [[buffer(0)]], // [T, 64, 128]
+    device const half       *K [[buffer(1)]], // [T, 8,  128]
+    device const half       *V [[buffer(2)]], // [T, 8,  128]
+    device half             *O [[buffer(3)]], // [T, 64, 128]
+    constant QwenAttnParams &p [[buffer(4)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint  lane                 [[thread_index_in_simdgroup]])
+{
+    const uint qh = tgid.x;
+    const uint qi = tgid.y;
+    if (qh >= p.num_q_heads || qi >= p.seq_len) return;
+
+    const uint kvh = qh / (p.num_q_heads / p.num_kv_heads); // 64 / 8 = 8
+    const device half4 *qp = reinterpret_cast<const device half4 *>(Q + (qi * p.num_q_heads + qh) * 128u);
+    const float4 qv = float4(qp[lane]);
+
+    float m = -1e20f;
+    float l = 0.0f;
+    float4 o_acc = float4(0.0f);
+
+    // Causal loop: kj = 0 .. qi
+    for (uint kj = 0; kj <= qi; ++kj) {
+        const device half4 *kp = reinterpret_cast<const device half4 *>(K + (kj * p.num_kv_heads + kvh) * 128u);
+        const device half4 *vp = reinterpret_cast<const device half4 *>(V + (kj * p.num_kv_heads + kvh) * 128u);
+        float score = simd_sum(metal::dot(qv, float4(kp[lane]))) * p.inv_sqrt_d;
+        float m_new = max(m, score);
+        float alpha = (m > -1e15f) ? exp(m - m_new) : 0.0f;
+        float w     = exp(score - m_new);
+        o_acc = o_acc * alpha + w * float4(vp[lane]);
+        l     = l * alpha + w;
+        m     = m_new;
+    }
+
+    device half4 *op = reinterpret_cast<device half4 *>(O + (qi * p.num_q_heads + qh) * 128u);
+    op[lane] = half4(o_acc / max(l, 1e-30f));
+}
+
+// ============================================================================
+// 4. Qwen3 Elementwise SwiGLU (silu(gate) * up) & Residual Add
+// ============================================================================
+kernel void qwen3_swiglu(
+    device const half *gate [[buffer(0)]],
+    device const half *up   [[buffer(1)]],
+    device half       *out  [[buffer(2)]],
+    constant uint     &n4   [[buffer(3)]],
+    uint gid                [[thread_position_in_grid]])
+{
+    if (gid >= n4) return;
+    float4 g = float4(reinterpret_cast<const device half4 *>(gate)[gid]);
+    float4 u = float4(reinterpret_cast<const device half4 *>(up)[gid]);
+    reinterpret_cast<device half4 *>(out)[gid] = half4((g / (1.0f + exp(-g))) * u);
+}
+
+kernel void qwen3_add_inplace(
+    device half       *dst [[buffer(0)]],
+    device const half *src [[buffer(1)]],
+    constant uint     &n4  [[buffer(2)]],
+    uint gid               [[thread_position_in_grid]])
+{
+    if (gid >= n4) return;
+    device half4 *d = reinterpret_cast<device half4 *>(dst);
+    const device half4 *s = reinterpret_cast<const device half4 *>(src);
+    d[gid] = half4(float4(d[gid]) + float4(s[gid]));
+}
