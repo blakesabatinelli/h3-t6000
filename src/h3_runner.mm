@@ -528,17 +528,28 @@ int main(int argc, const char **argv) {
             free(tmp_w);
         }
 
+        auto inv_shift_sigma = [](float sig, float shift) -> float {
+            if (sig <= 0.0f) return 0.0f;
+            if (sig >= 0.9999f) return 1.0f;
+            float denom = shift - (shift - 1.0f) * sig;
+            return (denom > 1e-6f) ? (sig / denom) : 1.0f;
+        };
+
         H3DualSchedule sched, sched_bg;
-        float t_start_fg = (init_vid && denoise_strength < 0.999f) ? denoise_strength : 1.0f;
-        h3_schedule_init_var(&sched, steps, shift_v, shift_a, knot_gamma, t_start_fg);
+        // Map hires denoise_strength / bg_strength in true noise space (sigma_0 == strength!)
+        // regardless of shift_v (avoids shift=12 turning str=0.24 into 79% noise!).
+        float u_start_fg = (init_vid && denoise_strength < 0.999f) ? inv_shift_sigma(denoise_strength, shift_v) : 1.0f;
+        h3_schedule_init_var(&sched, steps, shift_v, shift_a, knot_gamma, u_start_fg);
         if (keep_audio) {
             for (uint32_t i = 0; i <= steps; ++i) sched.sigmas_a[i] = 0.0f;
         }
         if (adaptive_hires) {
-            h3_schedule_init_var(&sched_bg, steps, shift_v, shift_a, knot_gamma, bg_strength);
+            float u_start_bg = inv_shift_sigma(bg_strength, shift_v);
+            h3_schedule_init_var(&sched_bg, steps, shift_v, shift_a, knot_gamma, u_start_bg);
         } else {
             sched_bg = sched;
         }
+        float t_start_fg = sched.sigmas_v[0];
 
         double t_init0 = h3_now_sec();
         H3BlockEngine *engine = [[H3BlockEngine alloc] initWithDevice:dev library:lib maxSeqLen:fullL.seq_len enableAne:use_ane];
@@ -819,12 +830,14 @@ int main(int argc, const char **argv) {
             }
 
             uint32_t realCubes = (validS + 63u) / 64u;
-            uint32_t pinStartCube = NV / 64u; // Pin ALL audio + text cubes (including boundary cube!)
+            uint32_t pinStartCube = NV / 64u; // Pin ALL audio + text + keyframe cubes (including boundary cube!)
             uint32_t eff_pct = (sparse_pct > 0u) ? sparse_pct : (mode_b ? 50u : 0u);
             uint32_t topk = 0u;
-            // Mode A defaults to 100% exact dense FlashAttention-2; Mode B (or explicit --sparse-pct)
-            // runs Full-128d Audio-Exact Sparse on middle layers (6..43) + exact dense on edge layers!
-            if (!dense_attn && realCubes > 48u && eff_pct > 0u && eff_pct < 100u) {
+            // Step-Adaptive Sparsity: On full generation (!init_vid), ALWAYS run 100% Exact Dense on
+            // Steps 0..1 (where global prompt adherence, layout & 3D motion form!), then GPU+AMX
+            // Co-Exec Audio/Keyframe-Exact Sparse on middle layers (6..43) for Steps 2..steps-1!
+            const int allow_sparse_step = (init_vid != NULL) || (steps < 4u) || (step >= 2u);
+            if (!dense_attn && allow_sparse_step && realCubes > 48u && eff_pct > 0u && eff_pct < 100u) {
                 uint32_t pinnedCnt = (realCubes > pinStartCube ? (realCubes - pinStartCube) : 0u) + 3u;
                 topk = (uint32_t)((realCubes * eff_pct + 99u) / 100u);
                 if (topk < pinnedCnt + 16u) topk = pinnedCnt + 16u;

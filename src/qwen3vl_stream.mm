@@ -16,9 +16,10 @@ struct W4GemmDimsHost {
     uint32_t M, N, K, num_k_tiles, kt_offset, total_k_tiles;
 };
 
-struct QwenNormParamsHost { uint32_t seq_len, hidden_size; float eps; };
-struct QwenRopeParamsHost { uint32_t seq_len, num_q_heads, num_kv_heads; float eps, rope_theta; uint32_t use_rope_table; };
-struct QwenAttnParamsHost { uint32_t seq_len, num_q_heads, num_kv_heads; float inv_sqrt_d; };
+struct QwenNormParamsHost  { uint32_t seq_len, hidden_size; float eps; };
+struct QwenRopeParamsHost  { uint32_t seq_len, num_q_heads, num_kv_heads; float eps, rope_theta; uint32_t use_rope_table; };
+struct QwenAttnParamsHost  { uint32_t seq_len, num_q_heads, num_kv_heads; float inv_sqrt_d; };
+struct QwenScaleParamsHost { uint32_t n4; float scale; };
 
 #define H3VP_MAGIC 0x50563348u // 'H3VP'
 typedef struct {
@@ -166,7 +167,8 @@ int main(int argc, const char **argv) {
         id<MTLBuffer> bufCB   = [dev newBufferWithLength:16u * 2u options:MTLResourceStorageModeShared];
         for (int i = 0; i < 16; ++i) ((__fp16 *)bufCB.contents)[i] = (__fp16)hdr.codebook[i];
 
-        id<MTLBuffer> bufH    = [dev newBufferWithLength:(size_t)T_pad * QWEN3_HIDDEN * 2u options:MTLResourceStorageModeShared];
+        // FP32 residual stream bufH (immune to BF16 massive-activation FP16 overflow/drift!)
+        id<MTLBuffer> bufH    = [dev newBufferWithLength:(size_t)T_pad * QWEN3_HIDDEN * 4u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufNorm = [dev newBufferWithLength:(size_t)T_pad * QWEN3_HIDDEN * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufQ    = [dev newBufferWithLength:(size_t)T_pad * QWEN3_Q_DIM  * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufK    = [dev newBufferWithLength:(size_t)T_pad * QWEN3_KV_DIM * 2u options:MTLResourceStorageModeShared];
@@ -182,29 +184,33 @@ int main(int argc, const char **argv) {
             memcpy(bufRopeSin.contents, vis_sin, (size_t)seq_len * 64u * sizeof(float));
         }
 
-        memset(bufH.contents, 0, (size_t)T_pad * QWEN3_HIDDEN * 2u);
+        memset(bufH.contents, 0, (size_t)T_pad * QWEN3_HIDDEN * 4u);
+        __fp16 *emb_row_tmp = (__fp16 *)malloc(QWEN3_HIDDEN * sizeof(__fp16));
+        float  *h_f32_init  = (float *)bufH.contents;
         for (uint32_t s = 0; s < seq_len; ++s) {
             uint64_t tid = (uint64_t)token_ids[s];
             if (tid >= hdr.vocab_size) tid = 0;
             uint64_t row_off = hdr.off_embed + tid * QWEN3_HIDDEN * 2ULL;
-            if (pread(fd, ((uint8_t *)bufH.contents) + (size_t)s * QWEN3_HIDDEN * 2u,
-                      QWEN3_HIDDEN * 2u, (off_t)row_off) != (ssize_t)(QWEN3_HIDDEN * 2u)) {
+            if (pread(fd, emb_row_tmp, QWEN3_HIDDEN * 2u, (off_t)row_off) != (ssize_t)(QWEN3_HIDDEN * 2u)) {
                 fprintf(stderr, "FATAL: pread embed row failed\n");
+                free(emb_row_tmp);
                 close(fd);
                 return 1;
             }
+            float *dst = h_f32_init + (size_t)s * QWEN3_HIDDEN;
+            for (uint32_t d = 0; d < QWEN3_HIDDEN; ++d) dst[d] = (float)emb_row_tmp[d];
         }
+        free(emb_row_tmp);
         close(fd);
 
         // Scatter Qwen3-VL vision tower embeddings into <|image_pad|> rows!
         if (vis_img && vhdr.num_vis > 0u) {
-            __fp16 *hp = (__fp16 *)bufH.contents;
             for (uint32_t v = 0; v < vhdr.num_vis; ++v) {
                 uint32_t row = vis_idx[v];
                 if (row < seq_len) {
-                    memcpy(hp + (size_t)row * QWEN3_HIDDEN,
-                           vis_img + (size_t)v * QWEN3_HIDDEN,
-                           QWEN3_HIDDEN * sizeof(__fp16));
+                    float *dst = h_f32_init + (size_t)row * QWEN3_HIDDEN;
+                    const __fp16 *src = vis_img + (size_t)v * QWEN3_HIDDEN;
+                    for (uint32_t d = 0; d < QWEN3_HIDDEN; ++d) dst[d] = (float)src[d];
                 }
             }
         }
@@ -288,16 +294,16 @@ int main(int argc, const char **argv) {
             [enc setBytes:&ap length:sizeof(ap) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(QWEN3_Q_HEADS, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-            // 5. O projection + Residual Add
+            // 5. O projection + FP32 Residual Add
             encodeW4(enc, bufO, lb, L.off_o_w4, L.off_o_sc, bufSub, QWEN3_Q_DIM, QWEN3_HIDDEN);
-            uint32_t n4_h = (seq_len * QWEN3_HIDDEN) / 4u;
+            struct QwenScaleParamsHost add1 = { (seq_len * QWEN3_HIDDEN) / 4u, 1.0f };
             [enc setComputePipelineState:psoAdd];
             [enc setBuffer:bufH   offset:0 atIndex:0];
             [enc setBuffer:bufSub offset:0 atIndex:1];
-            [enc setBytes:&n4_h length:4 atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(n4_h, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBytes:&add1 length:sizeof(add1) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(add1.n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            // 6. Post-Attention RMSNorm + SwiGLU MLP (5120 -> 25600 -> 5120) + Residual Add
+            // 6. Post-Attention RMSNorm + Scaled SwiGLU (2^-6 -> down_proj -> *64 into FP32 bufH!)
             [enc setComputePipelineState:psoNorm];
             [enc setBuffer:bufH    offset:0             atIndex:0];
             [enc setBuffer:lb      offset:L.off_post_norm atIndex:1];
@@ -308,36 +314,37 @@ int main(int argc, const char **argv) {
             encodeW4(enc, bufNorm, lb, L.off_gate_w4, L.off_gate_sc, bufGate, QWEN3_HIDDEN, QWEN3_FFN);
             encodeW4(enc, bufNorm, lb, L.off_up_w4,   L.off_up_sc,   bufUp,   QWEN3_HIDDEN, QWEN3_FFN);
 
-            uint32_t n4_f = (T_pad * QWEN3_FFN) / 4u;
+            struct QwenScaleParamsHost swp = { (T_pad * QWEN3_FFN) / 4u, 1.0f / 64.0f };
             [enc setComputePipelineState:psoSwiGlu];
             [enc setBuffer:bufGate offset:0 atIndex:0];
             [enc setBuffer:bufUp   offset:0 atIndex:1];
             [enc setBuffer:bufGate offset:0 atIndex:2]; // in-place
-            [enc setBytes:&n4_f length:4 atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(n4_f, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBytes:&swp length:sizeof(swp) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(swp.n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             encodeW4(enc, bufGate, lb, L.off_down_w4, L.off_down_sc, bufSub, QWEN3_FFN, QWEN3_HIDDEN);
+            struct QwenScaleParamsHost add2 = { (seq_len * QWEN3_HIDDEN) / 4u, 64.0f };
             [enc setComputePipelineState:psoAdd];
             [enc setBuffer:bufH   offset:0 atIndex:0];
             [enc setBuffer:bufSub offset:0 atIndex:1];
-            [enc setBytes:&n4_h length:4 atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(n4_h, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBytes:&add2 length:sizeof(add2) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(add2.n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
 
-            // DeepStack visual feature injection after decoder layers 0, 1, 2 (exact Qwen3VLTextModel!)
+            // DeepStack visual feature injection after decoder layers 0, 1, 2 (exact FP32 residual add!)
             if (vis_ds && l < vhdr.num_deepstack && vhdr.num_vis > 0u) {
-                __fp16 *hp = (__fp16 *)bufH.contents;
+                float *hp = (float *)bufH.contents;
                 const __fp16 *ds_l = vis_ds + (size_t)l * vhdr.num_vis * QWEN3_HIDDEN;
                 for (uint32_t v = 0; v < vhdr.num_vis; ++v) {
                     uint32_t row = vis_idx[v];
                     if (row < seq_len) {
-                        __fp16 *dst = hp + (size_t)row * QWEN3_HIDDEN;
+                        float *dst = hp + (size_t)row * QWEN3_HIDDEN;
                         const __fp16 *src = ds_l + (size_t)v * QWEN3_HIDDEN;
                         for (uint32_t d = 0; d < QWEN3_HIDDEN; ++d) {
-                            dst[d] = (__fp16)((float)dst[d] + (float)src[d]);
+                            dst[d] += (float)src[d];
                         }
                     }
                 }
@@ -346,22 +353,17 @@ int main(int argc, const char **argv) {
 
         double sec = h3_now_sec() - t0;
 
-        // 4. Write exact unnormalized layer-50 hidden states [seq_len, 5120] float32!
+        // 4. Write exact unnormalized layer-50 FP32 hidden states [seq_len, 5120]!
         FILE *of = fopen(out_path, "wb");
         if (!of) { fprintf(stderr, "FATAL: cannot write %s\n", out_path); return 1; }
-        float *row_f32 = (float *)malloc(QWEN3_HIDDEN * sizeof(float));
-        const __fp16 *h_out = (const __fp16 *)bufH.contents;
-        double rms = 0.0;
-        for (uint32_t s = 0; s < seq_len; ++s) {
-            for (uint32_t d = 0; d < QWEN3_HIDDEN; ++d) {
-                float v = (float)h_out[(size_t)s * QWEN3_HIDDEN + d];
-                row_f32[d] = v;
-                rms += (double)v * (double)v;
-            }
-            fwrite(row_f32, sizeof(float), QWEN3_HIDDEN, of);
-        }
+        const float *h_out = (const float *)bufH.contents;
+        fwrite(h_out, sizeof(float), (size_t)seq_len * QWEN3_HIDDEN, of);
         fclose(of);
-        free(row_f32);
+        double rms = 0.0;
+        for (size_t i = 0; i < (size_t)seq_len * QWEN3_HIDDEN; ++i) {
+            double v = (double)h_out[i];
+            rms += v * v;
+        }
         free(token_ids);
         free(vis_idx); free(vis_img); free(vis_ds); free(vis_cos); free(vis_sin);
 

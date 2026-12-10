@@ -25,7 +25,7 @@ Run all commands from the repository root (`h3-t6000/`).
 
 ### A. Broadcast 1080p Master — First-Frame / Keyframe Guided (Recommended)
 
-Runs the full upgraded on-device broadcast pipeline: **Stage 0.5 Qwen3-VL Vision Tower** (exact `<Picture i>` + 3× DeepStack + 3D mRoPE) → **Stage 2A W8 8-Step** (GPU+AMX co-executed Audio/Keyframe-Exact Sparse on middle layers, 100% dense on edge/audio/text/vision/keyframes) → **Stage 2B Keyframe-Anchored 2-Stage DCT-II Hires (`576×960`)** → **Stage 4 Folded SPAN Broadcast VSR (`1080p` + temporal anti-shimmer)** → **10-bit Apple Silicon Media Engine HEVC Main10** (or `--master prores` for 10-bit 4:2:2 ProRes 422 HQ `.mov`) + **48 kHz broadcast loudness-normalized stereo**.
+Runs the clean, fast on-device broadcast pipeline: **Stage 0.5 Qwen3-VL Vision Tower** (exact `<Picture i>` + 3× DeepStack + 3D mRoPE) → **Single-Stage Native W8 8-Step** (Steps 1–2 100% exact dense for prompt layout, Steps 3–8 GPU+AMX co-executed Audio/Keyframe-Exact Sparse) → **Stage 4 Folded SPAN Broadcast VSR (`1080p` + temporal anti-shimmer)** → **10-bit Apple Silicon Media Engine HEVC Main10** (or `--master prores` for 10-bit 4:2:2 ProRes 422 HQ `.mov`) + **48 kHz broadcast loudness-normalized stereo**.
 
 ```bash
 caffeinate -i uv run \
@@ -37,14 +37,12 @@ caffeinate -i uv run \
   --prompt "integrated_multimodal_description: [Shot 1] <3D camera move + articulated subject action matching FIRST image>. overall_soundscape: <Ambient bed + synchronized stereo foley>. non_diegetic_music: N/A" \
   --height 640 --width 384 --frames 124 \
   --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 50 \
-  --hires-height 960 --hires-width 576 --hires-steps 2 \
-  --hires-strength 0.24 --hires-bg-strength 0.10 \
   --upscale 1080p --master hevc10 \
   --mode A --seed 42 \
   --out broadcast_1080p.mp4
 ```
 
-*(For landscape 16:9, swap to `--height 384 --width 640 --hires-height 576 --hires-width 960`. For NLE broadcast ProRes 422 HQ `.mov` + 24-bit 48 kHz PCM, switch `--master prores`. For 100% dense attention on every layer, set `--sparse-pct 0 --hires-sparse-pct 0`.)*
+*(For extra native spatial detail on hero shots, increase resolution directly to `--height 768 --width 448` or exact 9:16 `--height 800 --width 448` — avoid latent-upscale `--hires-*` with the 8-step distilled Turbo LoRA, which pushes it off its distilled sigma grid. For landscape 16:9, swap to `--height 384 --width 640` or `--height 448 --width 768`. For NLE broadcast ProRes 422 HQ `.mov` + 24-bit 48 kHz PCM, switch `--master prores`.)*
 
 ---
 
@@ -59,8 +57,6 @@ caffeinate -i uv run \
   --prompt "integrated_multimodal_description: [Shot 1] <Camera framing & move> of <subject + features> <performing one clear physical action> in <location>. <Secondary background motion>. <Lighting direction, color palette, film grain>. overall_soundscape: <Ambient room tone>, <synchronized foley matching visible motion>. non_diegetic_music: N/A" \
   --height 384 --width 640 --frames 124 \
   --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 50 \
-  --hires-height 576 --hires-width 960 --hires-steps 2 \
-  --hires-strength 0.24 --hires-bg-strength 0.10 \
   --upscale 1080p --master hevc10 \
   --mode A --seed 42 \
   --out t2va_broadcast.mp4

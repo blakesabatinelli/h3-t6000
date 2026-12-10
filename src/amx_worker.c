@@ -542,8 +542,9 @@ static void *nope32_scout_amx_thread(void *arg) {
     const uint32_t ntiles = C / 64u;
     const uint32_t Ktop   = job->topk;
 
-    float    hv[128];
-    uint16_t hi[128];
+    float    *hv = (float    *)malloc((size_t)(Ktop + 1u) * sizeof(float));
+    uint16_t *hi = (uint16_t *)malloc((size_t)(Ktop + 1u) * sizeof(uint16_t));
+    if (!hv || !hi) { free(hv); free(hi); return NULL; }
 
     AMX_SET();
 
@@ -658,6 +659,8 @@ static void *nope32_scout_amx_thread(void *arg) {
     }
 
     AMX_CLR();
+    free(hv);
+    free(hi);
     return NULL;
 }
 
@@ -669,7 +672,6 @@ void h3_nope32_scout_amx(const __fp16 *Q_nope_pack, const __fp16 *K_nope_pack,
 {
     if (num_threads < 1) num_threads = 1;
     if (num_threads > 8) num_threads = 8;
-    if (topk > 128u) topk = 128u;
     if (real_cubes == 0u || real_cubes > pad_cubes) real_cubes = pad_cubes;
     if (topk > real_cubes) topk = real_cubes;
 

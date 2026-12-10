@@ -134,8 +134,8 @@ def main():
     ap.add_argument("--hires-height", type=int, default=0, help="Optional Stage 2B hires height (e.g. 960 vertical or 576 landscape)")
     ap.add_argument("--hires-width", type=int, default=0, help="Optional Stage 2B hires width (e.g. 576 vertical or 960 landscape)")
     ap.add_argument("--hires-steps", type=int, default=2, help="Stage 2B hires refinement steps (default 2)")
-    ap.add_argument("--hires-strength", type=float, default=0.45, help="Stage 2B foreground denoise strength (default 0.45)")
-    ap.add_argument("--hires-bg-strength", type=float, default=0.22, help="Frontier 7: Spatially-adaptive background strength (0=uniform)")
+    ap.add_argument("--hires-strength", type=float, default=0.40, help="Stage 2B foreground noise level sigma_0 (default 0.40)")
+    ap.add_argument("--hires-bg-strength", type=float, default=0.18, help="Frontier 7: Spatially-adaptive background noise sigma_0 (0=uniform)")
     ap.add_argument("--hires-sparse-pct", type=int, default=-1, help="Stage 2B middle-layer sparse pct (-1=auto 40%% on S>=14k, 0=exact dense)")
     # Optional first / last frame conditioning (MiniMax-H3 fl2va). Mode A only. See tools/h3_keyframes.py.
     ap.add_argument("--first-frame", type=str, default=None, help="Image the video starts from (stretched onto the canvas)")

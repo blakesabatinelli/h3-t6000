@@ -73,7 +73,7 @@ Start a clip from an image, end it on one, or both. `h3-t6000` runs MiniMax-H3's
 # One-time extraction of Qwen3-VL vision weights (~1.1 GB FP16; shard cache auto-purged)
 uv run --with torch --with numpy --with safetensors --with huggingface_hub python3 tools/extract_qwen3vl_vision.py
 
-# Full on-device 1080p 10-bit broadcast render from a starting keyframe
+# Full on-device 1080p 10-bit broadcast render from a starting keyframe (clean single-stage -> SPAN 1080p)
 caffeinate -i uv run \
   --with torch --with diffusers --with transformers --with accelerate --with tokenizers \
   --with safetensors --with numpy --with pillow \
@@ -82,7 +82,6 @@ caffeinate -i uv run \
   --first-frame keyframes/start.png \
   --dit models/minimax_h3_dit_w8_8step.h3m1 --steps 8 --shift-v 12.0 --sparse-pct 50 \
   --height 640 --width 384 --frames 124 \
-  --hires-height 960 --hires-width 576 --hires-steps 2 --hires-strength 0.24 --hires-bg-strength 0.10 \
   --upscale 1080p --master hevc10 --mode A --out shot_1080p.mp4
 ```
 

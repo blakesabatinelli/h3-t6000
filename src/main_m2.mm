@@ -605,9 +605,10 @@ int main(int argc, const char **argv) {
         }
 
         // ------------------------------------------------------------------
-        // [6/6] GPU vs Dual-AMX Sparse FlashAttention-2 Co-Execution Parity!
+        // [6/6] GPU vs Dual-AMX Sparse FlashAttention-2 + High-Cube Scout Parity!
+        //   Includes topk=160 > 128 regression check (matches 124f 576x960 Stage 2B)!
         // ------------------------------------------------------------------
-        printf("\n[6/6] GPU vs DUAL-AMX SPARSE FLASHATTENTION-2 PARITY (S=512, pin=384, topk=4)\n");
+        printf("\n[6/6] GPU vs DUAL-AMX SPARSE FLASHATTENTION-2 PARITY (S=512 + topk=160 scout)\n");
         {
             const uint32_t S_sp = 512u, H_sp = 8u, C_sp = 8u, K_sp = 4u, PIN_sp = 384u;
             const float inv_sd = 1.0f / sqrtf(128.0f), out_sc = 1.0f / 64.0f;
@@ -666,6 +667,37 @@ int main(int argc, const char **argv) {
             printf("  GPU vs Dual-AMX Sparse FlashAttn-2 : max_err=%.2e rel_l2=%.2e (%s)\n",
                    mx, rel, (rel < 5e-3) ? "PASS!" : "FAIL!");
             free(kpack);
+
+            // Regression check: scout with topk=160 (> 128!) on realCubes=347, padCubes=384!
+            const uint32_t H_big = 2u, C_big = 384u, R_big = 347u, P_big = 312u, K_big = 160u;
+            __fp16   *qb  = (__fp16   *)h3_alloc_aligned(64, (size_t)H_big * C_big * 128u * 2u);
+            __fp16   *kb  = (__fp16   *)h3_alloc_aligned(64, (size_t)H_big * C_big * 128u * 2u);
+            __fp16   *sb  = (__fp16   *)h3_alloc_aligned(64, (size_t)H_big * C_big * C_big * 2u);
+            uint16_t *ib  = (uint16_t *)h3_alloc_aligned(64, (size_t)H_big * C_big * K_big * 2u);
+            memset(qb, 0, (size_t)H_big * C_big * 128u * 2u);
+            memset(kb, 0, (size_t)H_big * C_big * 128u * 2u);
+            memset(ib, 0xFF, (size_t)H_big * C_big * K_big * 2u);
+            for (size_t i = 0; i < (size_t)H_big * C_big * 128u; ++i) {
+                qb[i] = (__fp16)(((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f);
+                kb[i] = (__fp16)(((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f);
+            }
+            h3_nope32_scout_amx(qb, kb, sb, ib, H_big, C_big, R_big, P_big, K_big, 8);
+            int bad_idx = 0;
+            for (uint32_t h = 0; h < H_big; ++h) {
+                for (uint32_t q = 0; q < R_big; ++q) {
+                    const uint16_t *row = ib + ((size_t)h * C_big + q) * K_big;
+                    // Every pinned cube [P_big..R_big) must appear at start, and all K_big entries < R_big!
+                    for (uint32_t c = P_big; c < R_big; ++c) {
+                        if (row[c - P_big] != (uint16_t)c) bad_idx++;
+                    }
+                    for (uint32_t k = 0; k < K_big; ++k) {
+                        if (row[k] >= R_big) bad_idx++;
+                    }
+                }
+            }
+            printf("  High-Cube Scout Stride (K=160/347) : bad_entries=%d (%s)\n",
+                   bad_idx, (bad_idx == 0) ? "PASS!" : "FAIL!");
+            free(qb); free(kb); free(sb); free(ib);
         }
 
         printf("\n========================================================================\n");

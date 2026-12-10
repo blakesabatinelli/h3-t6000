@@ -25,13 +25,13 @@ struct QwenAttnParams {
 };
 
 // ============================================================================
-// 1. Qwen3 RMSNorm: y = x * rsqrt(mean(x^2) + eps) * weight
+// 1. Qwen3 Overflow-Proof FP32-Residual RMSNorm: y_f16 = (x_f32 / rms) * weight
 //    Dispatch: grid = (seq_len, 1, 1), threadgroup = (128, 1, 1)
 // ============================================================================
 kernel void qwen3_rmsnorm(
-    device const half       *x      [[buffer(0)]], // [T, 5120]
+    device const float      *x      [[buffer(0)]], // [T, 5120] FP32 residual stream!
     device const half       *weight [[buffer(1)]], // [5120]
-    device half             *y      [[buffer(2)]], // [T, 5120]
+    device half             *y      [[buffer(2)]], // [T, 5120] FP16 GEMM input
     constant QwenNormParams &p      [[buffer(3)]],
     uint tgid                       [[threadgroup_position_in_grid]],
     uint sgid                       [[simdgroup_index_in_threadgroup]],
@@ -39,23 +39,36 @@ kernel void qwen3_rmsnorm(
 {
     if (tgid >= p.seq_len) return;
     const uint D = p.hidden_size;
-    const device half *xr = x + tgid * D;
-    device half       *yr = y + tgid * D;
+    const device float *xr = x + tgid * D;
+    device half        *yr = y + tgid * D;
+
+    // Pass 1: Max-abs scaling prevents x^2 overflow on BF16 massive activations!
+    float amax = 0.0f;
+    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+        amax = max(amax, fabs(xr[(blk << 5u) + lane]));
+    }
+    float sg_mx = simd_max(amax);
+    threadgroup float tg_buf[4];
+    if (lane == 0u) tg_buf[sgid] = sg_mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_max = max(max(tg_buf[0], tg_buf[1]), max(tg_buf[2], tg_buf[3]));
+    float inv_max = (row_max > 1e-12f) ? (1.0f / row_max) : 1.0f;
 
     float sq = 0.0f;
     for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
-        float v = float(xr[(blk << 5u) + lane]);
+        float v = xr[(blk << 5u) + lane] * inv_max;
         sq += v * v;
     }
     float sg_sq = simd_sum(sq);
-    threadgroup float tg_sq[4];
-    if (lane == 0u) tg_sq[sgid] = sg_sq;
+    if (lane == 0u) tg_buf[sgid] = sg_sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float inv = rsqrt((tg_sq[0] + tg_sq[1] + tg_sq[2] + tg_sq[3]) / float(D) + p.eps);
+    float scaled_ms = (tg_buf[0] + tg_buf[1] + tg_buf[2] + tg_buf[3]) / float(D);
+    float inv = inv_max * rsqrt(scaled_ms + p.eps * inv_max * inv_max);
     for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
         uint c = (blk << 5u) + lane;
-        yr[c] = half(float(xr[c]) * inv * float(weight[c]));
+        float val = xr[c] * inv * float(weight[c]);
+        yr[c] = half(clamp(val, -65000.0f, 65000.0f));
     }
 }
 
@@ -193,29 +206,37 @@ kernel void qwen3_causal_gqa_attn(
 }
 
 // ============================================================================
-// 4. Qwen3 Elementwise SwiGLU (silu(gate) * up) & Residual Add
+// 4. Qwen3 Overflow-Proof Clamped SwiGLU (scaled by 2^-6) & FP32 Residual Add
 // ============================================================================
+struct QwenScaleParams {
+    uint  n4;
+    float scale;
+};
+
 kernel void qwen3_swiglu(
-    device const half *gate [[buffer(0)]],
-    device const half *up   [[buffer(1)]],
-    device half       *out  [[buffer(2)]],
-    constant uint     &n4   [[buffer(3)]],
-    uint gid                [[thread_position_in_grid]])
+    device const half       *gate [[buffer(0)]],
+    device const half       *up   [[buffer(1)]],
+    device half             *out  [[buffer(2)]],
+    constant QwenScaleParams &p   [[buffer(3)]],
+    uint gid                      [[thread_position_in_grid]])
 {
-    if (gid >= n4) return;
-    float4 g = float4(reinterpret_cast<const device half4 *>(gate)[gid]);
-    float4 u = float4(reinterpret_cast<const device half4 *>(up)[gid]);
-    reinterpret_cast<device half4 *>(out)[gid] = half4((g / (1.0f + exp(-g))) * u);
+    if (gid >= p.n4) return;
+    float4 g  = float4(reinterpret_cast<const device half4 *>(gate)[gid]);
+    float4 u  = float4(reinterpret_cast<const device half4 *>(up)[gid]);
+    float4 gc = clamp(g, float4(-40.0f), float4(40.0f));
+    float4 sig = select(1.0f / (1.0f + exp(-gc)), float4(0.0f), g < float4(-40.0f));
+    float4 s  = (g * sig * u) * p.scale;
+    reinterpret_cast<device half4 *>(out)[gid] = half4(clamp(s, float4(-65000.0f), float4(65000.0f)));
 }
 
 kernel void qwen3_add_inplace(
-    device half       *dst [[buffer(0)]],
-    device const half *src [[buffer(1)]],
-    constant uint     &n4  [[buffer(2)]],
-    uint gid               [[thread_position_in_grid]])
+    device float            *dst [[buffer(0)]], // FP32 residual stream!
+    device const half       *src [[buffer(1)]], // FP16 sublayer output
+    constant QwenScaleParams &p  [[buffer(2)]],
+    uint gid                     [[thread_position_in_grid]])
 {
-    if (gid >= n4) return;
-    device half4 *d = reinterpret_cast<device half4 *>(dst);
+    if (gid >= p.n4) return;
+    device float4 *d = reinterpret_cast<device float4 *>(dst);
     const device half4 *s = reinterpret_cast<const device half4 *>(src);
-    d[gid] = half4(float4(d[gid]) + float4(s[gid]));
+    d[gid] = d[gid] + float4(s[gid]) * p.scale;
 }
