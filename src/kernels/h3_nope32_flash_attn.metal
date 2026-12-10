@@ -10,6 +10,14 @@ struct RopePoolParams {
     float qk_norm_eps;   // 1e-5
 };
 
+struct EarProbeParams {
+    uint  seq_len;
+    uint  num_heads;     // 56
+    uint  pad_cubes;     // padded cubes stride
+    uint  pin_cubes;     // number of video cubes [0 .. pin_cubes) to probe
+    float inv_sqrt_d;    // 1 / sqrt(128)
+};
+
 struct FlashAttnParams {
     uint  seq_len;
     uint  num_heads;        // 56
@@ -121,7 +129,9 @@ kernel void h3_qk_norm_rope_headmajor(
 }
 
 // ============================================================================
-// Kernel 3B: Head-Major Per-Cube NoPE-32 + Compressed Summary KV Pooler
+// Kernel 3B: Head-Major Per-Cube NoPE-32 + Exact Mean Q/K/V + Value Variance Pooler
+//   Also emits exact Q_sum [H, C, 128] and V_stats [H, C, 2] = (||v_bar||^2, sum ||v_j - v_bar||^2)
+//   in one single pass with zero extra memory reads for SVG-EAR (ECCV 2026)!
 // ============================================================================
 kernel void h3_cube_pool_nope32_and_kv(
     device const half *Q_hm        [[buffer(0)]],
@@ -131,7 +141,9 @@ kernel void h3_cube_pool_nope32_and_kv(
     device half       *K_nope_pack [[buffer(4)]],
     device half       *K_sum       [[buffer(5)]],
     device half       *V_sum       [[buffer(6)]],
-    constant RopePoolParams &p     [[buffer(7)]],
+    device half       *Q_sum       [[buffer(7)]],
+    device float2     *V_stats     [[buffer(8)]],
+    constant RopePoolParams &p     [[buffer(9)]],
     uint2 tgid                     [[threadgroup_position_in_grid]],
     uint  lane                     [[thread_index_in_simdgroup]])
 {
@@ -155,6 +167,7 @@ kernel void h3_cube_pool_nope32_and_kv(
     float ks0 = 0.0f, ks1 = 0.0f, ks2 = 0.0f, ks3 = 0.0f;
     float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f, vs3 = 0.0f;
     float qm0 = 0.0f, km0 = 0.0f, qm1 = 0.0f, km1 = 0.0f;
+    float vsq = 0.0f;
 
     const uint h_base = h * p.seq_len * 128u;
     for (uint s = s0; s < s1; ++s) {
@@ -184,15 +197,25 @@ kernel void h3_cube_pool_nope32_and_kv(
             km1 += sqrt(k1 * k1 + k1p * k1p);
         }
 
-        vs0 += float(V_hm[base + lane]);
-        vs1 += float(V_hm[base + 32u + lane]);
-        vs2 += float(V_hm[base + 64u + lane]);
-        vs3 += float(V_hm[base + 96u + lane]);
+        float v0 = float(V_hm[base + lane]);
+        float v1 = float(V_hm[base + 32u + lane]);
+        float v2 = float(V_hm[base + 64u + lane]);
+        float v3 = float(V_hm[base + 96u + lane]);
+        vs0 += v0; vs1 += v1; vs2 += v2; vs3 += v3;
+        vsq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
     }
 
     qs0 *= inv; qs1 *= inv; qs2 *= inv; qs3 *= inv;
     ks0 *= inv; ks1 *= inv; ks2 *= inv; ks3 *= inv;
     vs0 *= inv; vs1 *= inv; vs2 *= inv; vs3 *= inv;
+
+    // Exact orthogonal V dispersion stats: ||v_bar||^2 and sum_j ||v_j - v_bar||^2
+    float v_norm2 = simd_sum(vs0 * vs0 + vs1 * vs1 + vs2 * vs2 + vs3 * vs3);
+    float v_tot2  = simd_sum(vsq);
+    float v_var   = max(0.0f, v_tot2 - float(cnt) * v_norm2);
+    if (lane == 0u) {
+        V_stats[h * p.num_cubes + cube] = float2(v_norm2, v_var);
+    }
 
     // Scout vectors use complex envelope on fast RoPE pairs, exact mean on slow/NoPE!
     float sq0 = fast0 ? (qm0 * inv) : qs0;
@@ -228,6 +251,145 @@ kernel void h3_cube_pool_nope32_and_kv(
     V_sum[kv_base + 32u + lane] = half(vs1);
     V_sum[kv_base + 64u + lane] = half(vs2);
     V_sum[kv_base + 96u + lane] = half(vs3);
+
+    Q_sum[kv_base + lane]       = half(qs0);
+    Q_sum[kv_base + 32u + lane] = half(qs1);
+    Q_sum[kv_base + 64u + lane] = half(qs2);
+    Q_sum[kv_base + 96u + lane] = half(qs3);
+}
+
+// ============================================================================
+// Kernel 3B-EAR: SVG-EAR (ECCV 2026) Streaming Value-Aware Error Probe
+//   Computes exact log2(eps_tilde^2[h, q_cube, k_cube]) via simdgroup_half8x8 MMA
+//   in O(C_q * N_k * d) with ONLY 2 KB TG SRAM and ZERO HBM logit materialization!
+//   Dispatch: grid = (num_heads=56, ceil(pin_cubes/16), 1), threadgroup = (64, 1, 1)
+// ============================================================================
+kernel void h3_svgear_error_probe(
+    device const half      *Q_sum      [[buffer(0)]], // [H, pad_cubes, 128]
+    device const half      *K_hm       [[buffer(1)]], // [H, seq_len, 128]
+    device const float2    *V_stats    [[buffer(2)]], // [H, pad_cubes] = (||v_bar||^2, sum||v-v_bar||^2)
+    device float           *err_scores [[buffer(3)]], // [H, pad_cubes, pad_cubes]
+    constant EarProbeParams &p         [[buffer(4)]],
+    uint2 tgid                         [[threadgroup_position_in_grid]],
+    uint  sgid                         [[simdgroup_index_in_threadgroup]],
+    uint  lane                         [[thread_index_in_simdgroup]])
+{
+    const uint h   = tgid.x;
+    const uint qc0 = tgid.y * 16u + sgid * 8u;
+    if (h >= p.num_heads || qc0 >= p.pin_cubes) return;
+
+    threadgroup float S_t[2][8 * 32]; // 2 KB total TG SRAM!
+    threadgroup float *S_sg = S_t[sgid];
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float scale_log2e = p.inv_sqrt_d * LOG2E;
+    const uint valid_q = min(8u, p.pin_cubes - qc0);
+
+    device const half *Q_sg = Q_sum + (h * p.pad_cubes + qc0) * 128u;
+    device const half *K_h  = K_hm  + h * p.seq_len * 128u;
+    device const float2 *Vs = V_stats + h * p.pad_cubes;
+
+    for (uint kc = 0; kc < p.pin_cubes; ++kc) {
+        const uint k0  = kc * 64u;
+        const uint cnt = (k0 < p.seq_len) ? min(64u, p.seq_len - k0) : 0u;
+        if (cnt == 0u) continue;
+
+        float s0[8], s1[8];
+        // Half 0: keys [k0 .. k0+31]
+        const uint v0 = min(32u, cnt);
+        if (v0 == 32u && valid_q == 8u) {
+            simdgroup_float8x8 acc[4];
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint d = 0; d < 128u; d += 8u) {
+                simdgroup_half8x8 q_m;
+                simdgroup_load(q_m, Q_sg + d, 128u);
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_half8x8 k_m;
+                    simdgroup_load(k_m, K_h + (k0 + j * 8u) * 128u + d, 128u, ulong2(0), true);
+                    simdgroup_multiply_accumulate(acc[j], q_m, k_m, acc[j]);
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) simdgroup_store(acc[j], S_sg + j * 8u, 32u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint r = 0; r < 8u; ++r) s0[r] = S_sg[r * 32u + lane] * scale_log2e;
+        } else {
+            #pragma unroll
+            for (uint r = 0; r < 8u; ++r) {
+                float dot = 0.0f;
+                if (r < valid_q && lane < v0) {
+                    const device half4 *qp = reinterpret_cast<const device half4 *>(Q_sg + r * 128u);
+                    const device half4 *kp = reinterpret_cast<const device half4 *>(K_h + (k0 + lane) * 128u);
+                    for (uint u = 0; u < 32u; ++u) dot += metal::dot(float4(qp[u]), float4(kp[u]));
+                }
+                s0[r] = dot * scale_log2e;
+            }
+        }
+
+        // Half 1: keys [k0+32 .. k0+63]
+        const uint v1 = (cnt > 32u) ? (cnt - 32u) : 0u;
+        if (v1 == 32u && valid_q == 8u) {
+            simdgroup_float8x8 acc[4];
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint d = 0; d < 128u; d += 8u) {
+                simdgroup_half8x8 q_m;
+                simdgroup_load(q_m, Q_sg + d, 128u);
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j) {
+                    simdgroup_half8x8 k_m;
+                    simdgroup_load(k_m, K_h + (k0 + 32u + j * 8u) * 128u + d, 128u, ulong2(0), true);
+                    simdgroup_multiply_accumulate(acc[j], q_m, k_m, acc[j]);
+                }
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) simdgroup_store(acc[j], S_sg + j * 8u, 32u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint r = 0; r < 8u; ++r) s1[r] = S_sg[r * 32u + lane] * scale_log2e;
+        } else {
+            #pragma unroll
+            for (uint r = 0; r < 8u; ++r) {
+                float dot = 0.0f;
+                if (r < valid_q && lane < v1) {
+                    const device half4 *qp = reinterpret_cast<const device half4 *>(Q_sg + r * 128u);
+                    const device half4 *kp = reinterpret_cast<const device half4 *>(K_h + (k0 + 32u + lane) * 128u);
+                    for (uint u = 0; u < 32u; ++u) dot += metal::dot(float4(qp[u]), float4(kp[u]));
+                }
+                s1[r] = dot * scale_log2e;
+            }
+        }
+
+        const float2 vst = Vs[kc];
+        const float v_norm2 = vst.x;
+        const float v_var   = vst.y;
+        const bool a0 = (lane < v0);
+        const bool a1 = (lane < v1);
+        const float inv_cnt = 1.0f / float(cnt);
+
+        #pragma unroll
+        for (uint r = 0; r < 8u; ++r) {
+            if (r >= valid_q) break;
+            float x0 = a0 ? s0[r] : -1e20f;
+            float x1 = a1 ? s1[r] : -1e20f;
+            float m_c   = simd_max(max(x0, x1));
+            float s_bar = simd_sum((a0 ? s0[r] : 0.0f) + (a1 ? s1[r] : 0.0f)) * inv_cnt;
+            float p_bar = exp2(clamp(s_bar - m_c, -60.0f, 0.0f));
+            float d0    = a0 ? (exp2(clamp(s0[r] - m_c, -60.0f, 0.0f)) - p_bar) : 0.0f;
+            float d1    = a1 ? (exp2(clamp(s1[r] - m_c, -60.0f, 0.0f)) - p_bar) : 0.0f;
+            float e_key = simd_sum(d0 * d0 + d1 * d1);
+            float e_val = (p_bar * p_bar) * v_var;
+            float log2_err = 2.0f * m_c + log2(max(v_norm2 * e_key + e_val, 1e-30f));
+            if (lane == 0u) {
+                err_scores[(h * p.pad_cubes + (qc0 + r)) * p.pad_cubes + kc] = log2_err;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -464,7 +626,6 @@ kernel void h3_flash_attn_nope32_sparse(
 
     constexpr float LOG2E = 1.4426950408889634f;
     const float scale_log2e = p.inv_sqrt_d * LOG2E;
-    const float bias_log2e  = p.log_cube_size * LOG2E;
     const uint h_base = h * p.seq_len * 128u;
     device const half *Q_sg = Q_hm + h_base + q0 * 128u;
 
@@ -483,15 +644,15 @@ kernel void h3_flash_attn_nope32_sparse(
         const device uint16_t *sel = topk_idx + (h * p.num_cubes + q_cube) * p.topk_cubes;
         const uint real_cubes = (p.seq_len + 63u) >> 6u;
 
-        uint sel_mask[16];
+        uint sel_mask[32];
         #pragma unroll
-        for (uint i = 0; i < 16u; ++i) sel_mask[i] = 0u;
+        for (uint i = 0; i < 32u; ++i) sel_mask[i] = 0u;
 
         const bool apply_pb = (p.prompt_bias_log2e != 0.0f) && (p.prompt_k0 < p.prompt_k1) && (q0 < p.prompt_q_end);
         for (uint ti = 0; ti < p.topk_cubes; ++ti) {
             uint k_cube = (uint)sel[ti];
             if (k_cube >= real_cubes) continue;
-            if (k_cube < 512u) sel_mask[k_cube >> 5u] |= (1u << (k_cube & 31u));
+            if (k_cube < 1024u) sel_mask[k_cube >> 5u] |= (1u << (k_cube & 31u));
             uint k0 = k_cube * 64u;
             uint v0 = min(32u, p.seq_len - k0);
             uint ka0 = k0 + lane;
@@ -513,17 +674,23 @@ kernel void h3_flash_attn_nope32_sparse(
             }
         }
 
+        // SVG-EAR (ECCV 2026) Parameter-Free Linear Centroid Compensation for unselected video cubes!
         if (p.log_cube_size > 0.0f) {
             const device half *ks_h = K_sum + (h * p.num_cubes) * 128u;
             const device half *vs_h = V_sum + (h * p.num_cubes) * 128u;
-            for (uint c0 = 0; c0 < real_cubes; c0 += 32u) {
-                uint vc = min(32u, real_cubes - c0);
-                uint sm = ((c0 >> 5u) < 16u) ? sel_mask[c0 >> 5u] : 0u;
+            const uint comp_cubes = (p.pin_start_tok > 0u) ? min(real_cubes, (p.pin_start_tok >> 6u)) : real_cubes;
+            for (uint c0 = 0; c0 < comp_cubes; c0 += 32u) {
+                uint vc = min(32u, comp_cubes - c0);
+                uint sm = ((c0 >> 5u) < 32u) ? sel_mask[c0 >> 5u] : 0u;
+                // Exact per-cube size bias log2(cnt_c) (handles any partial final cube cleanly!)
+                uint c_idx = c0 + lane;
+                uint cnt_c = (c_idx < comp_cubes) ? min(64u, p.seq_len - c_idx * 64u) : 1u;
+                float c_bias = log2(float(max(cnt_c, 1u)));
                 flash_attn_step_direct_bk32(Q_sg,
                                             ks_h + c0 * 128u,
                                             vs_h + c0 * 128u,
                                             Os_sg, S_sg, P_sg, row_m, row_l,
-                                            vc, sm, scale_log2e, bias_log2e, lane);
+                                            vc, sm, scale_log2e, c_bias, lane);
             }
         }
     }

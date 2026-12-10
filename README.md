@@ -30,7 +30,7 @@ Instead of leaving the CPU coprocessors and Neural Engine idle while the GPU run
 | Dual-Silicon (`GPU + Dual-AMX` concurrent) | `7.72 TFLOPS` | `2.38×` |
 | **Tri-Silicon (`GPU + Dual-AMX + Direct ANE` concurrent)** | **`11.29 TFLOPS`** | **`3.48×` Apple MPS** |
 | **Co-Executed Dense FlashAttention-2 (`S = 9,472`, 56 heads)** | `1,890 → 1,025 ms/blk` (`G=51.7s / A=51.6s`) | **`1.84×`** (0% quality loss) |
-| **Co-Executed Audio/KF-Exact Sparse FlashAttn (`S = 9,472`)** | `1,058 → 338 ms/blk` (**`64.8 s/step`**, `146.3 tok/s`) | **`3.13×`** attn (`cos = 0.9925`) |
+| **Co-Executed `SVG-EAR` Sparse FlashAttn (`S = 9,472`, 25%)** | `1,144 → 205 ms/blk` (**`55.4 s/step`**, `170.9 tok/s`) | **`5.57×`** attn (`cos = 0.9951` real 124f) |
 
 ### 3. End-to-End Real-Weight Pipeline Timings (M1 Pro 16 GB)
 
@@ -54,8 +54,8 @@ Instead of leaving the CPU coprocessors and Neural Engine idle while the GPU run
 | Native W8 Symmetric INT8 Kernels vs. FP64 Reference | Dequant `0.00e+00`, GEMM `rel_l2 = 2.09e-4` | **PASS** |
 | Tri-Silicon (`GPU+AMX+ANE`) vs. Dual-Silicon (`50.9M` scalars) | `rel_l2 = 1.38e-4`, `max_diff = 4.80e-4` (`NaN/Inf = 0`) | **PASS** |
 | Full 50-Layer Real MiniMax-H3 Tri-Silicon vs. Dual-Silicon (`S = 5,504`) | Video **`cos = 0.999986`**, Audio **`cos = 0.999906`** | **PASS** |
-| GPU vs. Dual-AMX Co-Exec Sparse FlashAttn-2 + High-Cube Scout (`K=160/347`) | `rel_l2 = 1.26e-3`, `max_err = 2.86e-6`, `bad = 0` | **PASS** |
-| Step-Adaptive Sparse (`Steps 1–2 Dense, 3–8 Sparse 50%`) vs. 100% Dense | Real-weight 8-step video latent **`cos = 0.9925`** | **PASS** |
+| GPU vs. Dual-AMX Co-Exec `SVG-EAR` FlashAttn-2 + High-Cube Scout (`K=160/347`) | `rel_l2 = 8.37e-4` (EAR), `322×` tighter MSE vs drop | **PASS** |
+| Real-Weight 124f `SVG-EAR 25%` (Steps 1–2 Dense, 3–4 EAR) vs. 100% Dense | Video **`cos = 0.9951`**, Audio **`cos = 0.9986`** (`25.2 dB`) | **PASS** |
 | Chebyshev-SVD AdaLN Basis (`r = 16`, continuous $\forall t \in [0,1]$) | `SVD trunc_err = 3.28e-7`, `2.58 ms / block` | **PASS** |
 | Pre-Folded `SPAN2x` VSR & Stripped `encoder_fp32.safetensors` vs. Reference | **`0.00e+00`** (bit-exact FP32) | **PASS** |
 
@@ -95,7 +95,7 @@ caffeinate -i uv run --with torch --with diffusers --with transformers --with ac
   tools/h3_generate.py \
   --dit models/minimax_h3_dit_w8_8step.h3m1 \
   --prompt "integrated_multimodal_description: [Shot 1] A cinematic medium-wide tracking shot of a golden retriever running joyfully along a sunlit sandy beach at golden hour, warm orange sunlight sparkling across gentle turquoise ocean waves rolling onto the wet shoreline, soft sea spray in the air, natural film grain, shallow depth of field. overall_soundscape: Rhythmic ocean waves breaking and washing over sand, soft coastal breeze, and light pawsteps on wet beach sand. non_diegetic_music: N/A" \
-  --height 384 --width 640 --frames 124 --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 50 --mode A --seed 42 \
+  --height 384 --width 640 --frames 124 --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 25 --mode A --seed 42 \
   --upscale 1080p --master hevc10 \
   --out clip_w8_1080p.mp4
 
@@ -125,7 +125,7 @@ caffeinate -i uv run \
   tools/h3_generate.py \
   --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
   --first-frame keyframes/start.png \
-  --dit models/minimax_h3_dit_w8_8step.h3m1 --steps 8 --shift-v 12.0 --sparse-pct 50 \
+  --dit models/minimax_h3_dit_w8_8step.h3m1 --steps 8 --shift-v 12.0 --sparse-pct 25 \
   --height 640 --width 384 --frames 124 \
   --upscale 1080p --master hevc10 --mode A --out shot_1080p.mp4
 ```

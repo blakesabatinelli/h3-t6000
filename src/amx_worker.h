@@ -64,6 +64,26 @@ typedef struct {
 // Bare-metal Dual-AMX Audio/Keyframe-Exact Block-Sparse (or Dense when topk_idx==NULL) FlashAttention-2
 //   - Queries touching >= pin_start_tok (audio + text + keyframes) execute 100% EXACT DENSE!
 //   - Optional `pg` applies annealed prompt-key logit bias strictly on video queries (NULL = off)!
+// SVG-EAR (ECCV 2026) Error-Aware Top-K Cube Selector (8-thread parallel over 56 heads!)
+//   Pins all audio+text+keyframe cubes [pin_start_cube .. real_cubes) + local 3D Morton neighbors,
+//   then routes remaining budget to video cubes with highest FP32 log2 error `err_scores`!
+void h3_svgear_select_topk_cpu(const float *err_scores, uint16_t *topk_idx,
+                               uint32_t H, uint32_t pad_cubes, uint32_t real_cubes,
+                               uint32_t pin_start_cube, uint32_t topk,
+                               int num_threads);
+
+// Bare-metal Dual-AMX Audio/Keyframe-Exact Block-Sparse FlashAttention-2 with optional
+// SVG-EAR Parameter-Free Linear Centroid Compensation (K_sum, V_sum) & Prompt-Key Logit Gain!
+void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                           const uint16_t *topk_idx,
+                           const __fp16 *K_sum, const __fp16 *V_sum,
+                           __fp16 *O_out, __fp16 *K_pack_scratch,
+                           uint32_t seq_len, uint32_t num_heads,
+                           uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
+                           uint32_t h_begin, uint32_t h_end,
+                           float inv_sqrt_d, float out_scale,
+                           const H3AmxPromptGain *pg, int num_threads);
+
 void h3_amx_flash_attn_sparse_pg(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
                                  const uint16_t *topk_idx,
                                  __fp16 *O_out, __fp16 *K_pack_scratch,

@@ -36,7 +36,7 @@ caffeinate -i uv run \
   --first-frame keyframes/YOUR_START_IMAGE.png \
   --prompt "integrated_multimodal_description: [Shot 1] <3D camera move + articulated subject action matching FIRST image>. overall_soundscape: <Ambient bed + synchronized stereo foley>. non_diegetic_music: N/A" \
   --height 640 --width 384 --frames 124 \
-  --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 50 \
+  --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 25 \
   --upscale 1080p --master hevc10 \
   --mode A --seed 42 \
   --out broadcast_1080p.mp4
@@ -56,7 +56,7 @@ caffeinate -i uv run \
   --dit models/minimax_h3_dit_w8_8step.h3m1 \
   --prompt "integrated_multimodal_description: [Shot 1] <Camera framing & move> of <subject + features> <performing one clear physical action> in <location>. <Secondary background motion>. <Lighting direction, color palette, film grain>. overall_soundscape: <Ambient room tone>, <synchronized foley matching visible motion>. non_diegetic_music: N/A" \
   --height 384 --width 640 --frames 124 \
-  --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 50 \
+  --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 25 \
   --upscale 1080p --master hevc10 \
   --mode A --seed 42 \
   --out t2va_broadcast.mp4

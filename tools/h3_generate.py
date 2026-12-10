@@ -134,6 +134,8 @@ def main():
     ap.add_argument("--noise-corr", type=float, default=0.18, help="Variance-preserving AR(1) temporal noise correlation (0=i.i.d., default 0.18)")
     ap.add_argument("--riflex", action="store_true", default=True, help="Enable RIFLEx temporal RoPE scaling on >5.2s (>124f) clips (default on)")
     ap.add_argument("--no-riflex", dest="riflex", action="store_false", help="Disable RIFLEx temporal RoPE scaling")
+    ap.add_argument("--ear", action="store_true", default=True, help="Use SVG-EAR error-aware routing + linear centroid compensation when sparse (default on)")
+    ap.add_argument("--no-ear", dest="ear", action="store_false", help="Use legacy score-based hard-drop sparse routing")
     # Optional Stage 2B: 2-Stage Hires Latent Refinement (works for BOTH text-only & keyframe-anchored!)
     ap.add_argument("--hires-height", type=int, default=0, help="Optional Stage 2B hires height (e.g. 960 vertical or 576 landscape)")
     ap.add_argument("--hires-width", type=int, default=0, help="Optional Stage 2B hires width (e.g. 576 vertical or 960 landscape)")
@@ -271,6 +273,8 @@ def main():
         ]
         if args.riflex:
             dit_cmd.append("--riflex")
+        if not args.ear:
+            dit_cmd.append("--no-ear")
         dit_cmd += kf_args + text_tag_args
         if args.debug:
             dit_cmd.append("--debug")

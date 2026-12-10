@@ -701,6 +701,118 @@ int main(int argc, const char **argv) {
             printf("  High-Cube Scout Stride (K=160/347) : bad_entries=%d (%s)\n",
                    bad_idx, (bad_idx == 0) ? "PASS!" : "FAIL!");
             free(qb); free(kb); free(sb); free(ib);
+
+            // [7/7] SVG-EAR (ECCV 2026) Full Pipeline Parity + MSE vs Hard-Drop Sparse against 100% Exact Dense!
+            printf("\n[7/7] SVG-EAR ERROR-AWARE ROUTING + CENTROID COMPENSATION PARITY (S=1024, 16 cubes, 31%% density)\n");
+            const uint32_t S_e = 1024u, H_e = 8u, C_e = 64u, R_e = 16u, P_e = 14u, K_e = 5u;
+            id<MTLBuffer> eQhm   = [dev newBufferWithLength:(size_t)H_e * S_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eKhm   = [dev newBufferWithLength:(size_t)H_e * S_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eVhm   = [dev newBufferWithLength:(size_t)H_e * S_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eQNp   = [dev newBufferWithLength:(size_t)H_e * C_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eKNp   = [dev newBufferWithLength:(size_t)H_e * C_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eQSum  = [dev newBufferWithLength:(size_t)H_e * C_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eKSum  = [dev newBufferWithLength:(size_t)H_e * C_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eVSum  = [dev newBufferWithLength:(size_t)H_e * C_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eVSt   = [dev newBufferWithLength:(size_t)H_e * C_e * 2u * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eErr   = [dev newBufferWithLength:(size_t)H_e * C_e * C_e * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eScS   = [dev newBufferWithLength:(size_t)H_e * C_e * C_e * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eIdxE  = [dev newBufferWithLength:(size_t)H_e * C_e * K_e * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eIdxD  = [dev newBufferWithLength:(size_t)H_e * C_e * K_e * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eODen  = [dev newBufferWithLength:(size_t)S_e * H_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eOEarG = [dev newBufferWithLength:(size_t)S_e * H_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eOEarA = [dev newBufferWithLength:(size_t)S_e * H_e * 128u * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> eODrp  = [dev newBufferWithLength:(size_t)S_e * H_e * 128u * 2u options:MTLResourceStorageModeShared];
+            __fp16 *ekpack = (__fp16 *)h3_alloc_aligned(64, (size_t)R_e * 128u * 64u * 2u);
+
+            // Structured video-like clustered Q/K/V: smooth cubes + a few high-variance edge cubes!
+            __fp16 *eqp = (__fp16 *)eQhm.contents, *ekp = (__fp16 *)eKhm.contents, *evp = (__fp16 *)eVhm.contents;
+            for (uint32_t h = 0; h < H_e; ++h) {
+                for (uint32_t c = 0; c < R_e; ++c) {
+                    float qbase[128], kbase[128], vbase[128];
+                    float var_scale = (c == 3u || c == 9u) ? 0.55f : 0.06f; // 2 high-variance cubes, rest smooth!
+                    for (uint32_t d = 0; d < 128u; ++d) {
+                        qbase[d] = (((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f) - 1.0f) * 0.7f;
+                        kbase[d] = (((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f) - 1.0f) * 0.7f;
+                        vbase[d] = (((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f) - 1.0f) * 0.7f;
+                    }
+                    for (uint32_t j = 0; j < 64u; ++j) {
+                        size_t off = ((size_t)h * S_e + c * 64u + j) * 128u;
+                        for (uint32_t d = 0; d < 128u; ++d) {
+                            eqp[off + d] = (__fp16)(qbase[d] + (((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f) - 1.0f) * 0.08f);
+                            ekp[off + d] = (__fp16)(kbase[d] + (((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f) - 1.0f) * var_scale);
+                            evp[off + d] = (__fp16)(vbase[d] + (((float)(h3_splitmix64(&rs) & 0xFFFFu) / 32768.0f) - 1.0f) * var_scale);
+                        }
+                    }
+                }
+            }
+
+            id<MTLComputePipelineState> pPool  = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"h3_cube_pool_nope32_and_kv"] error:&es];
+            id<MTLComputePipelineState> pProbe = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"h3_svgear_error_probe"] error:&es];
+            id<MTLComputePipelineState> pDen   = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"h3_flash_attn_dense"] error:&es];
+            struct { uint32_t seq_len, num_heads, num_cubes; float eps; } erp = { S_e, H_e, C_e, 1e-5f };
+            struct { uint32_t seq_len, num_heads, pad_cubes, pin_cubes; float inv_sd; } epp = { S_e, H_e, C_e, P_e, inv_sd };
+
+            cb = [qs commandBuffer]; enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pPool];
+            [enc setBuffer:eQhm offset:0 atIndex:0]; [enc setBuffer:eKhm offset:0 atIndex:1]; [enc setBuffer:eVhm offset:0 atIndex:2];
+            [enc setBuffer:eQNp offset:0 atIndex:3]; [enc setBuffer:eKNp offset:0 atIndex:4];
+            [enc setBuffer:eKSum offset:0 atIndex:5]; [enc setBuffer:eVSum offset:0 atIndex:6];
+            [enc setBuffer:eQSum offset:0 atIndex:7]; [enc setBuffer:eVSt offset:0 atIndex:8];
+            [enc setBytes:&erp length:sizeof(erp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(H_e, C_e, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc setComputePipelineState:pProbe];
+            [enc setBuffer:eQSum offset:0 atIndex:0]; [enc setBuffer:eKhm offset:0 atIndex:1];
+            [enc setBuffer:eVSt offset:0 atIndex:2];  [enc setBuffer:eErr offset:0 atIndex:3];
+            [enc setBytes:&epp length:sizeof(epp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(H_e, (P_e + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            h3_svgear_select_topk_cpu((const float *)eErr.contents, (uint16_t *)eIdxE.contents, H_e, C_e, R_e, P_e, K_e, 8);
+            h3_nope32_scout_amx((const __fp16 *)eQNp.contents, (const __fp16 *)eKNp.contents, (__fp16 *)eScS.contents, (uint16_t *)eIdxD.contents, H_e, C_e, R_e, P_e, K_e, 8);
+
+            struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
+                     uint32_t pk0, pk1, pqe; float pbl; } fpd = { S_e, H_e, C_e, 0u, inv_sd, 0.0f, P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f };
+            struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
+                     uint32_t pk0, pk1, pqe; float pbl; } fpe = { S_e, H_e, C_e, K_e, inv_sd, logf(64.0f), P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f };
+            struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
+                     uint32_t pk0, pk1, pqe; float pbl; } fpdr= { S_e, H_e, C_e, K_e, inv_sd, 0.0f, P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f };
+
+            cb = [qs commandBuffer]; enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pDen];
+            [enc setBuffer:eQhm offset:0 atIndex:0]; [enc setBuffer:eKhm offset:0 atIndex:1]; [enc setBuffer:eVhm offset:0 atIndex:2];
+            [enc setBuffer:eODen offset:0 atIndex:3]; [enc setBytes:&fpd length:sizeof(fpd) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(H_e, S_e / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc setComputePipelineState:pSp];
+            [enc setBuffer:eQhm offset:0 atIndex:0]; [enc setBuffer:eKhm offset:0 atIndex:1]; [enc setBuffer:eVhm offset:0 atIndex:2];
+            [enc setBuffer:eIdxE offset:0 atIndex:3]; [enc setBuffer:eKSum offset:0 atIndex:4]; [enc setBuffer:eVSum offset:0 atIndex:5];
+            [enc setBuffer:eOEarG offset:0 atIndex:6]; [enc setBytes:&fpe length:sizeof(fpe) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(H_e, S_e / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc setBuffer:eIdxD offset:0 atIndex:3]; [enc setBuffer:eODrp offset:0 atIndex:6]; [enc setBytes:&fpdr length:sizeof(fpdr) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(H_e, S_e / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            h3_amx_flash_attn_ear(eqp, ekp, evp, (const uint16_t *)eIdxE.contents,
+                                  (const __fp16 *)eKSum.contents, (const __fp16 *)eVSum.contents,
+                                  (__fp16 *)eOEarA.contents, ekpack,
+                                  S_e, H_e, C_e, K_e, P_e * 64u, 0u, H_e, inv_sd, out_sc, NULL, 8);
+
+            double sq_ga = 0, sq_ear = 0, sq_drp = 0, ref_e = 0;
+            const __fp16 *od = (const __fp16 *)eODen.contents, *oeg = (const __fp16 *)eOEarG.contents;
+            const __fp16 *oea = (const __fp16 *)eOEarA.contents, *odr = (const __fp16 *)eODrp.contents;
+            for (size_t i = 0; i < (size_t)S_e * H_e * 128u; ++i) {
+                double vd = (double)(float)od[i], veg = (double)(float)oeg[i], vea = (double)(float)oea[i], vdr = (double)(float)odr[i];
+                sq_ga  += (veg - vea) * (veg - vea);
+                sq_ear += (vd - veg) * (vd - veg);
+                sq_drp += (vd - vdr) * (vd - vdr);
+                ref_e  += vd * vd;
+            }
+            double rel_ga  = sqrt(sq_ga  / (ref_e + 1e-18));
+            double rel_ear = sqrt(sq_ear / (ref_e + 1e-18));
+            double rel_drp = sqrt(sq_drp / (ref_e + 1e-18));
+            printf("  SVG-EAR GPU vs Dual-AMX Parity     : rel_l2=%.2e (%s)\n", rel_ga, (rel_ga < 5e-3) ? "PASS!" : "FAIL!");
+            printf("  vs Exact Dense @ 31%% density       : Hard-Drop rel_l2=%.4f -> SVG-EAR rel_l2=%.4f (%.2fx tighter!)\n",
+                   rel_drp, rel_ear, rel_drp / (rel_ear + 1e-12));
+            free(ekpack);
         }
 
         printf("\n========================================================================\n");

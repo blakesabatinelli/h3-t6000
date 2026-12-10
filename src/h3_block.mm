@@ -30,6 +30,11 @@ struct RopePoolParamsHost {
     float    qk_norm_eps;
 };
 
+struct EarProbeParamsHost {
+    uint32_t seq_len, num_heads, pad_cubes, pin_cubes;
+    float    inv_sqrt_d;
+};
+
 struct FlashAttnParamsHost {
     uint32_t seq_len, num_heads, num_cubes, topk_cubes;
     float    inv_sqrt_d, log_cube_size;
@@ -182,6 +187,7 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
     id<MTLComputePipelineState> _psoDualNorm;
     id<MTLComputePipelineState> _psoQkRopeHM;
     id<MTLComputePipelineState> _psoCubePool;
+    id<MTLComputePipelineState> _psoEarProbe;
     id<MTLComputePipelineState> _psoAttnDense;
     id<MTLComputePipelineState> _psoAttnSparse;
     id<MTLComputePipelineState> _psoSwiGluDual;
@@ -207,9 +213,12 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 
     id<MTLBuffer> _bufQNopePack;
     id<MTLBuffer> _bufKNopePack;
+    id<MTLBuffer> _bufQSum;
     id<MTLBuffer> _bufKSum;
     id<MTLBuffer> _bufVSum;
+    id<MTLBuffer> _bufVStats;
     id<MTLBuffer> _bufScoutScores;
+    id<MTLBuffer> _bufEarScores;
     id<MTLBuffer> _bufTopKIdx;
 
     id<MTLBuffer> _bufSlabGpu[2];
@@ -266,6 +275,7 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
     _psoDualNorm      = load_pso(device, library, "h3_fused_norm_adaln_dual_layout");
     _psoQkRopeHM    = load_pso(device, library, "h3_qk_norm_rope_headmajor");
     _psoCubePool    = load_pso(device, library, "h3_cube_pool_nope32_and_kv");
+    _psoEarProbe    = load_pso(device, library, "h3_svgear_error_probe");
     _psoAttnDense   = load_pso(device, library, "h3_flash_attn_dense");
     _psoAttnSparse  = load_pso(device, library, "h3_flash_attn_nope32_sparse");
     _psoSwiGluDual    = load_pso(device, library, "h3_swiglu_dual_layout");
@@ -300,9 +310,12 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 
     _bufQNopePack   = allocShared((size_t)H3_NUM_HEADS * _maxCubes * 128u * 2u);
     _bufKNopePack   = allocShared((size_t)H3_NUM_HEADS * _maxCubes * 128u * 2u);
+    _bufQSum        = allocShared((size_t)H3_NUM_HEADS * _maxCubes * 128u * 2u);
     _bufKSum        = allocShared((size_t)H3_NUM_HEADS * _maxCubes * 128u * 2u);
     _bufVSum        = allocShared((size_t)H3_NUM_HEADS * _maxCubes * 128u * 2u);
+    _bufVStats      = allocShared((size_t)H3_NUM_HEADS * _maxCubes * 2u * sizeof(float));
     _bufScoutScores = allocShared((size_t)H3_NUM_HEADS * _maxCubes * _maxCubes * 2u);
+    _bufEarScores   = allocShared((size_t)H3_NUM_HEADS * _maxCubes * _maxCubes * sizeof(float));
     _bufTopKIdx     = allocShared((size_t)H3_NUM_HEADS * _maxCubes * _maxCubes * 2u);
 
     const size_t maxSlabBytes = (size_t)H3_HIDDEN_SIZE * 1792u * 2u;
@@ -691,8 +704,23 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
             [enc setBuffer:_bufKNopePack offset:0 atIndex:4];
             [enc setBuffer:_bufKSum      offset:0 atIndex:5];
             [enc setBuffer:_bufVSum      offset:0 atIndex:6];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+            [enc setBuffer:_bufQSum      offset:0 atIndex:7];
+            [enc setBuffer:_bufVStats    offset:0 atIndex:8];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, padCubes, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            if (useSummaryKV) {
+                uint32_t pin0 = (pinStartCube > 0u && pinStartCube <= rawCubes) ? pinStartCube : rawCubes;
+                struct EarProbeParamsHost ep = { attnSeq, H3_NUM_HEADS, padCubes, pin0, 1.0f / sqrtf((float)H3_HEAD_DIM) };
+                [enc setComputePipelineState:_psoEarProbe];
+                [enc setBuffer:_bufQSum      offset:0 atIndex:0];
+                [enc setBuffer:_bufKhm       offset:0 atIndex:1];
+                [enc setBuffer:_bufVStats    offset:0 atIndex:2];
+                [enc setBuffer:_bufEarScores offset:0 atIndex:3];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, (pin0 + 15u) / 16u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
         }
         [enc endEncoding];
         [cb commit];
@@ -700,16 +728,22 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
     }
     prof.ms_rope_pool = (h3_now_sec() - t0) * 1e3;
 
-    // Step 4: Bare-Metal AMX NoPE-32 Semantic Block Scout (pinned self + neighbors + audio/text!)
+    // Step 4: Block Routing — SVG-EAR Error-Aware Routing (useSummaryKV=YES) or NoPE-32 Score Scout
     t0 = h3_now_sec();
     if (sparseTopK > 0u) {
         if (sparseTopK > rawCubes) sparseTopK = rawCubes;
         uint32_t pin0 = (pinStartCube > 0u && pinStartCube <= rawCubes) ? pinStartCube : rawCubes;
-        h3_nope32_scout_amx((const __fp16 *)_bufQNopePack.contents,
-                            (const __fp16 *)_bufKNopePack.contents,
-                            (__fp16 *)_bufScoutScores.contents,
-                            (uint16_t *)_bufTopKIdx.contents,
-                            H3_NUM_HEADS, padCubes, rawCubes, pin0, sparseTopK, 8);
+        if (useSummaryKV) {
+            h3_svgear_select_topk_cpu((const float *)_bufEarScores.contents,
+                                      (uint16_t *)_bufTopKIdx.contents,
+                                      H3_NUM_HEADS, padCubes, rawCubes, pin0, sparseTopK, 8);
+        } else {
+            h3_nope32_scout_amx((const __fp16 *)_bufQNopePack.contents,
+                                (const __fp16 *)_bufKNopePack.contents,
+                                (__fp16 *)_bufScoutScores.contents,
+                                (uint16_t *)_bufTopKIdx.contents,
+                                H3_NUM_HEADS, padCubes, rawCubes, pin0, sparseTopK, 8);
+        }
     }
     prof.ms_nope_scout = (h3_now_sec() - t0) * 1e3;
 
@@ -796,8 +830,8 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
                 [pcb waitUntilCompleted];
             }
         } else {
-            // Co-Execute Audio/Keyframe-Exact Block-Sparse FlashAttention-2 across GPU + Dual-AMX!
-            uint32_t hGpu = (!useSummaryKV && attnSeq >= 1024u) ? _attnGpuHeads : H3_NUM_HEADS;
+            // Co-Execute Audio/Keyframe-Exact Block-Sparse (or SVG-EAR + Linear Compensation!) across GPU + Dual-AMX!
+            uint32_t hGpu = (attnSeq >= 1024u) ? _attnGpuHeads : ((attnSeq >= 128u) ? 28u : H3_NUM_HEADS);
             if (hGpu > H3_NUM_HEADS) hGpu = H3_NUM_HEADS;
             prof.attn_gpu_heads = hGpu;
 
@@ -827,14 +861,16 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 
             if (hGpu < H3_NUM_HEADS) {
                 double ta0 = h3_now_sec();
-                h3_amx_flash_attn_sparse_pg((const __fp16 *)_bufQhm.contents,
-                                            (const __fp16 *)_bufKhm.contents,
-                                            (const __fp16 *)_bufVhm.contents,
-                                            (const uint16_t *)_bufTopKIdx.contents,
-                                            (__fp16 *)_bufQ.contents,
-                                            (__fp16 *)_bufAmxKPack.contents,
-                                            attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, pinStartTok,
-                                            hGpu, H3_NUM_HEADS, invSqrtD, attnOutScale, pgPtr, 8);
+                h3_amx_flash_attn_ear((const __fp16 *)_bufQhm.contents,
+                                      (const __fp16 *)_bufKhm.contents,
+                                      (const __fp16 *)_bufVhm.contents,
+                                      (const uint16_t *)_bufTopKIdx.contents,
+                                      useSummaryKV ? (const __fp16 *)_bufKSum.contents : NULL,
+                                      useSummaryKV ? (const __fp16 *)_bufVSum.contents : NULL,
+                                      (__fp16 *)_bufQ.contents,
+                                      (__fp16 *)_bufAmxKPack.contents,
+                                      attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, pinStartTok,
+                                      hGpu, H3_NUM_HEADS, invSqrtD, attnOutScale, pgPtr, 8);
                 prof.ms_attn_amx = (h3_now_sec() - ta0) * 1e3;
             }
 

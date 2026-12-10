@@ -293,6 +293,7 @@ int main(int argc, const char **argv) {
         float prompt_gain = 0.0f; // Annealed prompt-key logit bias on video queries (Steps 0..2, 0=off)
         float noise_corr  = 0.0f; // Variance-preserving AR(1) temporal noise correlation (0..0.5, 0=off)
         int   riflex      = 0;    // RIFLEx intrinsic temporal RoPE rescaling for extended clips (>124f)
+        int   use_ear     = 1;    // SVG-EAR (ECCV 2026) error-aware routing + linear centroid compensation (default ON)
         int keep_audio = 0;
         int mode_b = 0;
         uint64_t seed = 42ULL;
@@ -319,6 +320,8 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--prompt-gain") == 0   && i + 1 < argc) prompt_gain = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--noise-corr") == 0    && i + 1 < argc) noise_corr  = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--riflex") == 0)                        riflex      = 1;
+            else if (strcmp(argv[i], "--ear") == 0)                           use_ear     = 1;
+            else if (strcmp(argv[i], "--no-ear") == 0)                        use_ear     = 0;
             else if (strcmp(argv[i], "--keep-audio") == 0)                    keep_audio  = 1;
             else if (strcmp(argv[i], "--height") == 0        && i + 1 < argc) height      = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--width") == 0         && i + 1 < argc) width       = (uint32_t)atoi(argv[++i]);
@@ -581,10 +584,10 @@ int main(int argc, const char **argv) {
                width, height, num_frames, (double)num_frames / 24.0, T_lat, H_lat, W_lat, T_audio);
         printf("Packed Seq    : Full S=%u (%u video + %u audio + %u text) | Steps: %u (sv=%.1f sa=%.1f str=%.2f beta=%.2f gam=%.2f)\n",
                fullL.seq_len, fullL.num_video, N_audio, T_text, steps, shift_v, shift_a, t_start_fg, ode_beta, knot_gamma);
-        printf("Mode / Seed   : Mode %s%s%s | seed=%llu | pGain=%.2f nCorr=%.2f riflex=%s | Init RSS=%.2f GiB\n\n",
+        printf("Mode / Seed   : Mode %s%s%s | seed=%llu | pGain=%.2f nCorr=%.2f riflex=%s ear=%s | Init RSS=%.2f GiB\n\n",
                mode_b ? "B (Pyramid+Taylor)" : "A (Exact-Grid)", init_vid ? " [HIRES]" : "",
                (engine.modSlots == 5u) ? " [PENTA-5SLOT]" : (adaptive_hires ? " [ADAPTIVE-4SLOT]" : ""),
-               (unsigned long long)seed, prompt_gain, noise_corr, riflex ? "ON" : "OFF", current_phys_footprint_gib());
+               (unsigned long long)seed, prompt_gain, noise_corr, riflex ? "ON" : "OFF", use_ear ? "SVG-EAR" : "DROP", current_phys_footprint_gib());
 
         // 6. Draw exact initial Gaussian noise (or load & re-noise Stage-1 latents for 2-Stage Hires Refine!)
         float *vid_eps_raster = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
@@ -947,12 +950,14 @@ int main(int argc, const char **argv) {
                                (size_t)validAT * H3_HIDDEN_SIZE * 4u);
                     }
                 } else {
-                    // Critical early/late edge layers (0..5, 44..49) always run 100% exact dense attention!
-                    uint32_t blk_topk = (l < 6u || l >= 44u) ? 0u : topk;
+                    // Edge layers stay 100% exact dense: SVG-EAR preserves global context via centroid
+                    // compensation so only 4 edge layers (0..1, 48..49) need dense; hard-drop keeps 12 (0..5, 44..49)!
+                    const uint32_t edge_l = use_ear ? 2u : 6u;
+                    uint32_t blk_topk = (l < edge_l || l >= (hdr.logical_layers - edge_l)) ? 0u : topk;
                     engine.debugCheckStages = (debug_layers && l >= 42u) ? YES : NO;
                     bp = [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
                                   ropeCos:bufCos ropeSin:bufSin
-                                   seqLen:S validSeqLen:validS pinStartCube:pinStartCube sparseTopK:blk_topk useSummaryKV:NO applyHadamard:(hdr.apply_hadamard != 0u)];
+                                   seqLen:S validSeqLen:validS pinStartCube:pinStartCube sparseTopK:blk_topk useSummaryKV:(use_ear && blk_topk > 0u) applyHadamard:(hdr.apply_hadamard != 0u)];
                 }
                 sum_attn_ms += bp.ms_attn;
                 sum_attn_g  += bp.ms_attn_gpu;

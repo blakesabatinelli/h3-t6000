@@ -696,6 +696,112 @@ void h3_nope32_scout_amx(const __fp16 *Q_nope_pack, const __fp16 *K_nope_pack,
 }
 
 // ============================================================================
+// Worker 3B: SVG-EAR (ECCV 2026) Error-Aware Top-K Selector (FP32 err_scores)
+// ============================================================================
+typedef struct {
+    const float *err_scores; // [H, pad_cubes, pad_cubes]
+    uint16_t    *topk_idx;   // [H, pad_cubes, topk]
+    uint32_t     pad_cubes;
+    uint32_t     real_cubes;
+    uint32_t     pin_start_cube;
+    uint32_t     topk;
+    uint32_t     h_begin, h_end;
+} EarSelectJob;
+
+static void *svgear_select_thread(void *arg) {
+    EarSelectJob *job = (EarSelectJob *)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    const uint32_t C    = job->pad_cubes;
+    const uint32_t R    = job->real_cubes;
+    const uint32_t P0   = (job->pin_start_cube < R) ? job->pin_start_cube : R;
+    const uint32_t Ktop = job->topk;
+
+    float    *hv = (float    *)malloc((size_t)(Ktop + 1u) * sizeof(float));
+    uint16_t *hi = (uint16_t *)malloc((size_t)(Ktop + 1u) * sizeof(uint16_t));
+    if (!hv || !hi) { free(hv); free(hi); return NULL; }
+
+    for (uint32_t h = job->h_begin; h < job->h_end; ++h) {
+        const float *eh = job->err_scores + (size_t)h * C * C;
+        uint16_t    *oh = job->topk_idx   + (size_t)h * C * Ktop;
+
+        for (uint32_t q = 0; q < R; ++q) {
+            const float *row = eh + (size_t)q * C;
+            uint16_t    *dst = oh + (size_t)q * Ktop;
+            uint32_t pinned = 0u;
+
+            // 1. Always pin ALL audio + text + vision + keyframe cubes [P0 .. R)
+            for (uint32_t c = P0; c < R && pinned < Ktop; ++c) dst[pinned++] = (uint16_t)c;
+
+            // 2. Always pin local 3D Morton cube neighborhood (q, q-1, q+1) inside video [0 .. P0)
+            uint32_t loc[3], nloc = 0u;
+            if (q < P0) {
+                loc[nloc++] = q;
+                if (q > 0u)      loc[nloc++] = q - 1u;
+                if (q + 1u < P0) loc[nloc++] = q + 1u;
+            }
+            for (uint32_t i = 0; i < nloc && pinned < Ktop; ++i) dst[pinned++] = (uint16_t)loc[i];
+
+            // 3. Fill remaining budget with video cubes having HIGHEST SVG-EAR compensation error!
+            uint32_t rem = Ktop - pinned;
+            if (rem > 0u && q < P0) {
+                uint32_t hsz = 0u;
+                for (uint32_t j = 0; j < P0; ++j) {
+                    int is_loc = 0;
+                    for (uint32_t i = 0; i < nloc; ++i) {
+                        if (j == loc[i]) { is_loc = 1; break; }
+                    }
+                    if (is_loc) continue;
+                    float v = row[j];
+                    if (hsz < rem) {
+                        hv[hsz] = v;
+                        hi[hsz] = (uint16_t)j;
+                        hsz++;
+                        if (hsz == rem) {
+                            for (int i = (int)(rem / 2u) - 1; i >= 0; --i)
+                                heap_sift_down(hv, hi, rem, (uint32_t)i);
+                        }
+                    } else if (v > hv[0]) {
+                        hv[0] = v;
+                        hi[0] = (uint16_t)j;
+                        heap_sift_down(hv, hi, rem, 0u);
+                    }
+                }
+                for (uint32_t i = 0; i < hsz; ++i) dst[pinned++] = hi[i];
+            }
+            while (pinned < Ktop) dst[pinned++] = (uint16_t)R;
+        }
+    }
+
+    free(hv);
+    free(hi);
+    return NULL;
+}
+
+void h3_svgear_select_topk_cpu(const float *err_scores, uint16_t *topk_idx,
+                               uint32_t H, uint32_t pad_cubes, uint32_t real_cubes,
+                               uint32_t pin_start_cube, uint32_t topk,
+                               int num_threads)
+{
+    if (num_threads < 1) num_threads = 1;
+    if (num_threads > 8) num_threads = 8;
+    if (real_cubes == 0u || real_cubes > pad_cubes) real_cubes = pad_cubes;
+    if (topk > real_cubes) topk = real_cubes;
+
+    pthread_t threads[8];
+    EarSelectJob jobs[8];
+    uint32_t base = 0;
+    for (int t = 0; t < num_threads; ++t) {
+        uint32_t cnt = H / (uint32_t)num_threads + ((uint32_t)t < (H % (uint32_t)num_threads) ? 1u : 0u);
+        jobs[t] = (EarSelectJob){ err_scores, topk_idx, pad_cubes, real_cubes, pin_start_cube, topk, base, base + cnt };
+        base += cnt;
+    }
+    for (int t = 1; t < num_threads; ++t) pthread_create(&threads[t], NULL, svgear_select_thread, &jobs[t]);
+    svgear_select_thread(&jobs[0]);
+    for (int t = 1; t < num_threads; ++t) pthread_join(threads[t], NULL);
+}
+
+// ============================================================================
 // Worker 4: Bare-Metal Dual-AMX Exact Dense FlashAttention-2 (D=128, BQ=32, BK=64)
 //   - Runs heads [h_begin..h_end) concurrently with Metal GPU heads [0..h_begin)!
 //   - Processes 1 head at a time across all 8 P-core threads so K_pack + V_hm
@@ -725,6 +831,8 @@ typedef struct {
     const __fp16   *K_pack;  // [K_tiles, 128, 64]
     const __fp16   *V_h;     // [S, 128]
     const uint16_t *topk_idx; // Optional: [H, pad_cubes, topk_cubes] (NULL = dense!)
+    const __fp16   *K_sum_h; // Optional SVG-EAR centroids [pad_cubes, 128]
+    const __fp16   *V_sum_h; // Optional SVG-EAR centroids [pad_cubes, 128]
     __fp16         *O_out;   // [S, num_heads * 128]
     uint32_t        seq_len;
     uint32_t        num_heads;
@@ -985,6 +1093,173 @@ static void *amx_flash_head_thread(void *arg) {
             }
         }
 
+        // SVG-EAR (ECCV 2026) Parameter-Free Linear Centroid Compensation for unselected video cubes!
+        // Matches GPU h3_flash_attn_nope32_sparse mathematically (O(1) AMX tiles per query cube!).
+        if (is_sparse && job->K_sum_h != NULL && job->V_sum_h != NULL) {
+            uint32_t sel_mask[32];
+            memset(sel_mask, 0, sizeof(sel_mask));
+            for (uint32_t ti = 0; ti < job->topk_cubes; ++ti) {
+                uint32_t kc = (uint32_t)sel[ti];
+                if (kc < 1024u) sel_mask[kc >> 5u] |= (1u << (kc & 31u));
+            }
+            const uint32_t pin_c = (job->pin_start_tok > 0u) ? (job->pin_start_tok >> 6u) : ktiles;
+            const uint32_t comp_cubes = (pin_c < ktiles) ? pin_c : ktiles;
+
+            __attribute__((aligned(128))) __fp16 Kc_pack[128 * 64]; // 16 KB L1D
+            float c_bias_batch[64];
+            uint32_t c_cur = 0u;
+
+            while (c_cur < comp_cubes) {
+                uint32_t bcnt = 0u;
+                memset(Kc_pack, 0, sizeof(Kc_pack));
+                memset(V_pad,   0, sizeof(V_pad));
+                while (c_cur < comp_cubes && bcnt < 64u) {
+                    uint32_t kc = c_cur++;
+                    if (kc < 1024u && ((sel_mask[kc >> 5u] >> (kc & 31u)) & 1u)) continue;
+                    const __fp16 *ks = job->K_sum_h + (size_t)kc * 128u;
+                    const __fp16 *vs = job->V_sum_h + (size_t)kc * 128u;
+                    for (uint32_t d = 0; d < 128u; ++d) Kc_pack[d * 64u + bcnt] = ks[d];
+                    memcpy(V_pad + (size_t)bcnt * 128u, vs, 128u * sizeof(__fp16));
+                    uint32_t k0 = kc * 64u;
+                    uint32_t cnt_c = (k0 + 64u <= S) ? 64u : (S - k0);
+                    c_bias_batch[bcnt] = log2f((float)(cnt_c > 0u ? cnt_c : 1u));
+                    bcnt++;
+                }
+                if (bcnt == 0u) break;
+
+                // 1. S_f16[32 x 64] = Qp[32 x 128] @ Kc_pack[128 x 64] via AMX_FMA16
+                AMX_LDY(amx_ldst_op(0, Qp,            1));
+                AMX_LDY(amx_ldst_op(2, Qp + 64u,      1));
+                AMX_LDX(amx_ldst_op(0, Kc_pack,       1));
+                AMX_LDX(amx_ldst_op(2, Kc_pack + 64u, 1));
+                AMX_LDX(amx_ldst_op(4, Kc_pack + 128u,1));
+                AMX_LDX(amx_ldst_op(6, Kc_pack + 192u,1));
+                AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
+                AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
+                AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                for (uint32_t d = 4u; d < 128u; d += 4u) {
+                    const __fp16 *ap = Qp + (size_t)d * 32u;
+                    const __fp16 *bp = Kc_pack + (size_t)d * 64u;
+                    AMX_LDY(amx_ldst_op(0, ap,        1));
+                    AMX_LDX(amx_ldst_op(0, bp,        1));
+                    AMX_LDX(amx_ldst_op(2, bp + 64u,  1));
+                    AMX_LDY(amx_ldst_op(2, ap + 64u,  1));
+                    AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                    AMX_LDX(amx_ldst_op(4, bp + 128u, 1));
+                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                    AMX_LDX(amx_ldst_op(6, bp + 192u, 1));
+                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                }
+                for (uint32_t j = 0; j < 32u; ++j) AMX_STZ(amx_ldst_op(2u * j, S_f16 + j * 64u, 1));
+
+                // 2. Online softmax with exact per-cube log2(cnt_c) bias!
+                if (bcnt < 64u) memset(Pp + bcnt * 32u, 0, (64u - bcnt) * 32u * sizeof(__fp16));
+                for (uint32_t r = 0; r < valid_q; ++r) {
+                    const __fp16 *sr = S_f16 + r * 64u;
+                    float s_buf[64];
+                    float32x4_t vmax_v = vdupq_n_f32(-1e20f);
+                    for (uint32_t c = 0; c < bcnt; ++c) {
+                        float sv = (float)sr[c] * log2e + c_bias_batch[c];
+                        if (sv > 60000.0f) sv = 60000.0f;
+                        if (sv < -60000.0f) sv = -60000.0f;
+                        s_buf[c] = sv;
+                    }
+                    for (uint32_t c = bcnt; c < 64u; ++c) s_buf[c] = -1e20f;
+                    for (uint32_t c = 0; c < 64u; c += 4u) vmax_v = vmaxq_f32(vmax_v, vld1q_f32(s_buf + c));
+
+                    float m_blk = vmaxvq_f32(vmax_v);
+                    float m_old = row_m[r];
+                    float m_new = (m_blk > m_old) ? m_blk : m_old;
+                    float alpha = (m_old > -1e15f) ? exp2f(m_old - m_new) : 0.0f;
+                    if (alpha != 1.0f) {
+                        float *orow = O_f32 + r * 128u;
+                        float32x4_t va = vdupq_n_f32(alpha);
+                        for (uint32_t d = 0; d < 128u; d += 16u) {
+                            vst1q_f32(orow + d +  0u, vmulq_f32(vld1q_f32(orow + d +  0u), va));
+                            vst1q_f32(orow + d +  4u, vmulq_f32(vld1q_f32(orow + d +  4u), va));
+                            vst1q_f32(orow + d +  8u, vmulq_f32(vld1q_f32(orow + d +  8u), va));
+                            vst1q_f32(orow + d + 12u, vmulq_f32(vld1q_f32(orow + d + 12u), va));
+                        }
+                    }
+                    float32x4_t vmn = vdupq_n_f32(m_new);
+                    float p_buf[64];
+                    for (uint32_t c = 0; c < 64u; c += 4u) {
+                        float32x4_t pv = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c), vmn));
+                        vst1q_f32(p_buf + c, pv);
+                    }
+                    float l_blk = 0.0f;
+                    for (uint32_t c = 0; c < bcnt; ++c) {
+                        l_blk += p_buf[c];
+                        Pp[c * 32u + r] = (__fp16)p_buf[c];
+                    }
+                    row_l[r] = row_l[r] * alpha + l_blk;
+                    row_m[r] = m_new;
+                }
+                if (valid_q < 32u) {
+                    for (uint32_t c = 0; c < bcnt; ++c)
+                        for (uint32_t r = valid_q; r < 32u; ++r)
+                            Pp[c * 32u + r] = (__fp16)0.0f;
+                }
+
+                // 3. O_f32 += Pp[32 x 64] @ V_pad[64 x 128] via AMX_FMA16
+                for (uint32_t dh = 0; dh < 2u; ++dh) {
+                    const __fp16 *v0 = V_pad + dh * 64u;
+                    AMX_LDY(amx_ldst_op(0, Pp,       1));
+                    AMX_LDY(amx_ldst_op(2, Pp + 64u, 1));
+                    AMX_LDX(amx_ldst_op(0, v0,           1));
+                    AMX_LDX(amx_ldst_op(2, v0 + 128u,    1));
+                    AMX_LDX(amx_ldst_op(4, v0 + 256u,    1));
+                    AMX_LDX(amx_ldst_op(6, v0 + 384u,    1));
+                    AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
+                    AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
+                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    for (uint32_t k = 4u; k < 64u; k += 4u) {
+                        const __fp16 *ap = Pp + (size_t)k * 32u;
+                        const __fp16 *vp = V_pad + (size_t)k * 128u + dh * 64u;
+                        AMX_LDY(amx_ldst_op(0, ap,           1));
+                        AMX_LDY(amx_ldst_op(2, ap + 64u,     1));
+                        AMX_LDX(amx_ldst_op(0, vp,           1));
+                        AMX_LDX(amx_ldst_op(2, vp + 128u,    1));
+                        AMX_LDX(amx_ldst_op(4, vp + 256u,    1));
+                        AMX_LDX(amx_ldst_op(6, vp + 384u,    1));
+                        AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    }
+                    for (uint32_t j = 0; j < 32u; ++j) AMX_STZ(amx_ldst_op(2u * j, dO_f16 + j * 64u, 1));
+                    for (uint32_t r = 0; r < valid_q; ++r) {
+                        const __fp16 *src = dO_f16 + r * 64u;
+                        float        *dst = O_f32  + r * 128u + dh * 64u;
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float16x8_t h = vld1q_f16(src + c);
+                            vst1q_f32(dst + c,      vaddq_f32(vld1q_f32(dst + c),      vcvt_f32_f16(vget_low_f16(h))));
+                            vst1q_f32(dst + c + 4u, vaddq_f32(vld1q_f32(dst + c + 4u), vcvt_f32_f16(vget_high_f16(h))));
+                        }
+                    }
+                }
+            }
+        }
+
         // Normalize & write final O[q0..q0+valid_q-1, h*128..h*128+127] (scaled by exact out_scale!)
         for (uint32_t r = 0; r < valid_q; ++r) {
             float inv_l = job->out_scale / fmaxf(row_l[r], 1e-30f);
@@ -1029,14 +1304,15 @@ static void *amx_kpack_thread(void *arg) {
     return NULL;
 }
 
-void h3_amx_flash_attn_sparse_pg(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
-                                 const uint16_t *topk_idx,
-                                 __fp16 *O_out, __fp16 *K_pack_scratch,
-                                 uint32_t seq_len, uint32_t num_heads,
-                                 uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
-                                 uint32_t h_begin, uint32_t h_end,
-                                 float inv_sqrt_d, float out_scale,
-                                 const H3AmxPromptGain *pg, int num_threads)
+void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                           const uint16_t *topk_idx,
+                           const __fp16 *K_sum, const __fp16 *V_sum,
+                           __fp16 *O_out, __fp16 *K_pack_scratch,
+                           uint32_t seq_len, uint32_t num_heads,
+                           uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
+                           uint32_t h_begin, uint32_t h_end,
+                           float inv_sqrt_d, float out_scale,
+                           const H3AmxPromptGain *pg, int num_threads)
 {
     if (h_begin >= h_end || seq_len == 0u) return;
     if (num_threads < 1) num_threads = 1;
@@ -1062,6 +1338,8 @@ void h3_amx_flash_attn_sparse_pg(const __fp16 *Q_hm, const __fp16 *K_hm, const _
         const __fp16 *Q_h = Q_hm + (size_t)h * seq_len * 128u;
         const __fp16 *K_h = K_hm + (size_t)h * seq_len * 128u;
         const __fp16 *V_h = V_hm + (size_t)h * seq_len * 128u;
+        const __fp16 *Ks_h = K_sum ? (K_sum + (size_t)h * pad_cubes * 128u) : NULL;
+        const __fp16 *Vs_h = V_sum ? (V_sum + (size_t)h * pad_cubes * 128u) : NULL;
 
         // 1. Pack K_h -> K_pack_scratch across 8 threads (< 0.05 ms!)
         uint32_t kb = 0;
@@ -1074,11 +1352,11 @@ void h3_amx_flash_attn_sparse_pg(const __fp16 *Q_hm, const __fp16 *K_hm, const _
         amx_kpack_thread(&kjobs[0]);
         for (int t = 1; t < nt_k; ++t) pthread_join(threads[t], NULL);
 
-        // 2. Execute exact dense or Audio/Keyframe-Exact sparse FlashAttention-2 for head h across all 8 threads!
+        // 2. Execute exact dense or SVG-EAR sparse+compensated FlashAttention-2 for head h across all 8 threads!
         uint32_t qb = 0;
         for (int t = 0; t < nt_q; ++t) {
             uint32_t cnt = qtiles / (uint32_t)nt_q + ((uint32_t)t < (qtiles % (uint32_t)nt_q) ? 1u : 0u);
-            qjobs[t] = (AmxFlashHeadJob){ Q_h, K_pack_scratch, V_h, topk_idx, O_out, seq_len, num_heads, h,
+            qjobs[t] = (AmxFlashHeadJob){ Q_h, K_pack_scratch, V_h, topk_idx, Ks_h, Vs_h, O_out, seq_len, num_heads, h,
                                           pad_cubes, topk_cubes, pin_start_tok, qb, qb + cnt, inv_sqrt_d, out_scale,
                                           pk0, pk1, pqe, pbl };
             qb += cnt;
@@ -1087,6 +1365,20 @@ void h3_amx_flash_attn_sparse_pg(const __fp16 *Q_hm, const __fp16 *K_hm, const _
         amx_flash_head_thread(&qjobs[0]);
         for (int t = 1; t < nt_q; ++t) pthread_join(threads[t], NULL);
     }
+}
+
+void h3_amx_flash_attn_sparse_pg(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                                 const uint16_t *topk_idx,
+                                 __fp16 *O_out, __fp16 *K_pack_scratch,
+                                 uint32_t seq_len, uint32_t num_heads,
+                                 uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
+                                 uint32_t h_begin, uint32_t h_end,
+                                 float inv_sqrt_d, float out_scale,
+                                 const H3AmxPromptGain *pg, int num_threads)
+{
+    h3_amx_flash_attn_ear(Q_hm, K_hm, V_hm, topk_idx, NULL, NULL, O_out, K_pack_scratch,
+                          seq_len, num_heads, pad_cubes, topk_cubes, pin_start_tok,
+                          h_begin, h_end, inv_sqrt_d, out_scale, pg, num_threads);
 }
 
 void h3_amx_flash_attn_sparse(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
