@@ -65,26 +65,31 @@ def load_vae_encoder(vae_dir: str):
 
     with open(os.path.join(vae_dir, "config.json")) as f:
         cfg = json.load(f)
-    with open(os.path.join(vae_dir, "diffusion_pytorch_model.safetensors.index.json")) as f:
-        weight_map = json.load(f)["weight_map"]
-    keys = [k for k in weight_map if k.startswith("encoder.") or k.startswith("quant_conv.")]
-    if not keys:
-        raise RuntimeError(f"{vae_dir} has no encoder weights; keyframes need the original VAE shards, not only the "
-                           "decoder-only pack")
-    for shard in sorted({weight_map[k] for k in keys}):
-        if not os.path.exists(os.path.join(vae_dir, shard)):
-            raise RuntimeError(f"keyframes need the original VAE shard {shard} in {vae_dir}")
 
+    fast_enc = os.path.join(vae_dir, "encoder_fp32.safetensors")
     with init_empty_weights():  # no memory is allocated for the decoder we are about to drop
         vae = AutoencoderKLMiniMaxH3.from_config(cfg)
     vae.decoder = None
     vae.post_quant_conv = None
     state = {}
-    for shard in sorted({weight_map[k] for k in keys}):
-        with safe_open(os.path.join(vae_dir, shard), framework="pt", device="cpu") as f:
-            for k in keys:
-                if weight_map[k] == shard:
-                    state[k] = f.get_tensor(k).to(torch.float32)
+    if os.path.exists(fast_enc):
+        with safe_open(fast_enc, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                state[k] = f.get_tensor(k).to(torch.float32)
+    else:
+        with open(os.path.join(vae_dir, "diffusion_pytorch_model.safetensors.index.json")) as f:
+            weight_map = json.load(f)["weight_map"]
+        keys = [k for k in weight_map if k.startswith("encoder.") or k.startswith("quant_conv.")]
+        if not keys:
+            raise RuntimeError(f"{vae_dir} has no encoder weights; keyframes need encoder_fp32.safetensors or the original VAE shards")
+        for shard in sorted({weight_map[k] for k in keys}):
+            if not os.path.exists(os.path.join(vae_dir, shard)):
+                raise RuntimeError(f"keyframes need encoder_fp32.safetensors or original VAE shard {shard} in {vae_dir}")
+        for shard in sorted({weight_map[k] for k in keys}):
+            with safe_open(os.path.join(vae_dir, shard), framework="pt", device="cpu") as f:
+                for k in keys:
+                    if weight_map[k] == shard:
+                        state[k] = f.get_tensor(k).to(torch.float32)
     vae.load_state_dict(state, strict=False, assign=True)
     unloaded = [n for n, p in list(vae.encoder.named_parameters()) + list(vae.quant_conv.named_parameters()) if p.is_meta]
     if unloaded:
