@@ -196,7 +196,10 @@ static void run_token_refiner(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLComma
         [enc setBytes:&rp length:sizeof(rp) atIndex:10];
         [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, T_text, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        struct { uint32_t seq_len, heads, cubes, topk; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc; } fp = { T_text, H3_NUM_HEADS, 64u, 0u, 1.0f / sqrtf(128.0f), 0.0f, 0u, 0u, 1.0f / 64.0f };
+        struct { uint32_t seq_len, heads, cubes, topk; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
+                 uint32_t pk0, pk1, pqe; float pbl; } fp = {
+            T_text, H3_NUM_HEADS, 64u, 0u, 1.0f / sqrtf(128.0f), 0.0f, 0u, 0u, 1.0f / 64.0f, 0u, 0u, 0u, 0.0f
+        };
         [enc setComputePipelineState:psoAttn];
         [enc setBuffer:bQhm offset:0 atIndex:0]; [enc setBuffer:bKhm offset:0 atIndex:1];
         [enc setBuffer:bVhm offset:0 atIndex:2]; [enc setBuffer:bQ offset:0 atIndex:3];
@@ -287,6 +290,9 @@ int main(int argc, const char **argv) {
         uint32_t height = 384u, width = 640u, num_frames = 124u, steps = 4u;
         float shift_v = 6.0f, shift_a = 3.0f, denoise_strength = 1.0f, bg_strength = 0.0f;
         float ode_beta = 0.0f, knot_gamma = 1.0f;
+        float prompt_gain = 0.0f; // Annealed prompt-key logit bias on video queries (Steps 0..2, 0=off)
+        float noise_corr  = 0.0f; // Variance-preserving AR(1) temporal noise correlation (0..0.5, 0=off)
+        int   riflex      = 0;    // RIFLEx intrinsic temporal RoPE rescaling for extended clips (>124f)
         int keep_audio = 0;
         int mode_b = 0;
         uint64_t seed = 42ULL;
@@ -310,6 +316,9 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--bg-strength") == 0   && i + 1 < argc) bg_strength = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--ode-beta") == 0      && i + 1 < argc) ode_beta    = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--knot-gamma") == 0    && i + 1 < argc) knot_gamma  = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--prompt-gain") == 0   && i + 1 < argc) prompt_gain = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--noise-corr") == 0    && i + 1 < argc) noise_corr  = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--riflex") == 0)                        riflex      = 1;
             else if (strcmp(argv[i], "--keep-audio") == 0)                    keep_audio  = 1;
             else if (strcmp(argv[i], "--height") == 0        && i + 1 < argc) height      = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--width") == 0         && i + 1 < argc) width       = (uint32_t)atoi(argv[++i]);
@@ -495,10 +504,12 @@ int main(int argc, const char **argv) {
 
         const uint8_t kf_tag = adaptive_hires ? 4u : 3u;
         H3PackedLayout fullL, coarseL;
-        h3_layout_build_kf(&fullL, T_lat, H_patch, W_patch, N_audio, T_text, 0, num_kf, kf_is_last, kf_tag);
+        h3_layout_build_kf_ex(&fullL, T_lat, H_patch, W_patch, N_audio, T_text, 0, num_kf, kf_is_last, kf_tag, riflex);
         h3_layout_build(&coarseL, T_lat, H_patch, W_patch, N_audio, T_text, 1);
 
         // Optional per-text-row AdaLN tags (a keyframe's vision block is tagged video = 0 by MiniMax-H3)
+        // Track where the user's trailing prompt text starts (right after the last vision token!)
+        uint32_t prompt_text_offset = 0u;
         if (text_tags_path) {
             uint8_t *tt = (uint8_t *)malloc(T_text);
             FILE *ttf = fopen(text_tags_path, "rb");
@@ -511,6 +522,7 @@ int main(int argc, const char **argv) {
                 if (tt[k] > 2u) { fprintf(stderr, "FATAL: text tag %u at row %u (allowed: 0, 1, 2)\n", tt[k], k); return 1; }
                 fullL.token_tags[fullL.num_video + N_audio + k]     = tt[k];
                 coarseL.token_tags[coarseL.num_video + N_audio + k] = tt[k];
+                if (tt[k] == 0u && k + 1u < T_text) prompt_text_offset = k + 1u;
             }
             free(tt);
         }
@@ -569,10 +581,10 @@ int main(int argc, const char **argv) {
                width, height, num_frames, (double)num_frames / 24.0, T_lat, H_lat, W_lat, T_audio);
         printf("Packed Seq    : Full S=%u (%u video + %u audio + %u text) | Steps: %u (sv=%.1f sa=%.1f str=%.2f beta=%.2f gam=%.2f)\n",
                fullL.seq_len, fullL.num_video, N_audio, T_text, steps, shift_v, shift_a, t_start_fg, ode_beta, knot_gamma);
-        printf("Mode / Seed   : Mode %s%s%s | seed=%llu | Init RSS=%.2f GiB\n\n",
+        printf("Mode / Seed   : Mode %s%s%s | seed=%llu | pGain=%.2f nCorr=%.2f riflex=%s | Init RSS=%.2f GiB\n\n",
                mode_b ? "B (Pyramid+Taylor)" : "A (Exact-Grid)", init_vid ? " [HIRES]" : "",
                (engine.modSlots == 5u) ? " [PENTA-5SLOT]" : (adaptive_hires ? " [ADAPTIVE-4SLOT]" : ""),
-               (unsigned long long)seed, current_phys_footprint_gib());
+               (unsigned long long)seed, prompt_gain, noise_corr, riflex ? "ON" : "OFF", current_phys_footprint_gib());
 
         // 6. Draw exact initial Gaussian noise (or load & re-noise Stage-1 latents for 2-Stage Hires Refine!)
         float *vid_eps_raster = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
@@ -584,6 +596,20 @@ int main(int argc, const char **argv) {
         uint8_t *vid_is_bg    = (uint8_t *)calloc(fullL.num_video, 1u);
 
         fill_randn(vid_eps_raster, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM, seed);
+        // On-Manifold Variance-Preserving AR(1) Temporal Noise Prior:
+        //   eps[t] = rho * eps[t-1] + sqrt(1 - rho^2) * eta[t]  -> exact N(0, 1) marginal at every frame!
+        if (noise_corr > 0.0f && T_lat > 1u) {
+            float rho = (noise_corr > 0.5f) ? 0.5f : noise_corr;
+            float s1m = sqrtf(1.0f - rho * rho);
+            const size_t frame_floats = (size_t)H_patch * W_patch * H3_VIDEO_PATCH_DIM;
+            for (uint32_t t = 1u; t < T_lat; ++t) {
+                const float *prev = vid_eps_raster + (size_t)(t - 1u) * frame_floats;
+                float       *cur  = vid_eps_raster + (size_t)t * frame_floats;
+                for (size_t k = 0; k < frame_floats; ++k) {
+                    cur[k] = rho * prev[k] + s1m * cur[k];
+                }
+            }
+        }
         memcpy(vid_x_raster, vid_eps_raster, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         fill_randn(aud_x, (size_t)N_audio * H3_AUDIO_CHANNELS, seed + 100003ULL);
 
@@ -833,6 +859,18 @@ int main(int argc, const char **argv) {
             uint32_t pinStartCube = NV / 64u; // Pin ALL audio + text + keyframe cubes (including boundary cube!)
             uint32_t eff_pct = (sparse_pct > 0u) ? sparse_pct : (mode_b ? 50u : 0u);
             uint32_t topk = 0u;
+            // Annealed Prompt-Key Logit Gain: steers video queries toward prompt text during
+            // layout-forming Steps 0..1 (100%) and Step 2 (50%), tapering to 0 on Steps 3+!
+            float step_pg = 0.0f;
+            if (prompt_gain > 0.0f && !step_coarse) {
+                if (step < 2u)       step_pg = prompt_gain;
+                else if (step == 2u) step_pg = 0.5f * prompt_gain;
+            }
+            engine.promptKeyStart  = NV + N_audio + prompt_text_offset;
+            engine.promptKeyEnd    = NV + N_audio + T_text;
+            engine.promptQueryEnd  = NV;
+            engine.promptLogitGain = step_pg;
+
             // Step-Adaptive Sparsity: On full generation (!init_vid), ALWAYS run 100% Exact Dense on
             // Steps 0..1 (where global prompt adherence, layout & 3D motion form!), then GPU+AMX
             // Co-Exec Audio/Keyframe-Exact Sparse on middle layers (6..43) for Steps 2..steps-1!

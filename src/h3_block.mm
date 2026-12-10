@@ -36,6 +36,8 @@ struct FlashAttnParamsHost {
     uint32_t pin_start_tok;
     uint32_t head_offset;
     float    out_scale;
+    uint32_t prompt_k0, prompt_k1, prompt_q_end;
+    float    prompt_bias_log2e;
 };
 
 struct SwiGluChunkParamsHost {
@@ -239,6 +241,10 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 @synthesize aneActive = _aneActive;
 @synthesize modSlots  = _modSlots;
 @synthesize debugCheckStages = _debugCheckStages;
+@synthesize promptKeyStart  = _promptKeyStart;
+@synthesize promptKeyEnd    = _promptKeyEnd;
+@synthesize promptQueryEnd  = _promptQueryEnd;
+@synthesize promptLogitGain = _promptLogitGain;
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                        library:(id<MTLLibrary>)library
@@ -715,6 +721,9 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
         // Exact power-of-two downscale 2^-6 (1/64) keeps K=7168 to_out 100% overflow-free in FP16
         // on deep real MiniMax-H3 blocks (up to 4.19M!), unscaled cleanly by *64 into FP32 bufH!
         const float attnOutScale = 1.0f / 64.0f;
+        const float promptBiasLog2e = _promptLogitGain * 1.4426950408889634f;
+        const H3AmxPromptGain pg = { _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e };
+        const H3AmxPromptGain *pgPtr = (promptBiasLog2e != 0.0f && _promptKeyStart < _promptKeyEnd) ? &pg : NULL;
 
         if (sparseTopK == 0u) {
             // Co-Execute Exact Dense FlashAttention-2 across GPU heads [0..hGpu) + Dual-AMX heads [hGpu..56)!
@@ -723,7 +732,8 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
             prof.attn_gpu_heads = hGpu;
 
             struct FlashAttnParamsHost fp = {
-                attnSeq, H3_NUM_HEADS, padCubes, 0u, invSqrtD, 0.0f, pinStartTok, 0u, attnOutScale
+                attnSeq, H3_NUM_HEADS, padCubes, 0u, invSqrtD, 0.0f, pinStartTok, 0u, attnOutScale,
+                _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e
             };
             id<MTLCommandBuffer> gpuCb = nil;
             if (hGpu > 0u) {
@@ -743,13 +753,14 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 
             if (hGpu < H3_NUM_HEADS) {
                 double ta0 = h3_now_sec();
-                h3_amx_flash_attn_dense((const __fp16 *)_bufQhm.contents,
-                                        (const __fp16 *)_bufKhm.contents,
-                                        (const __fp16 *)_bufVhm.contents,
-                                        (__fp16 *)_bufQ.contents,
-                                        (__fp16 *)_bufAmxKPack.contents,
-                                        attnSeq, H3_NUM_HEADS, hGpu, H3_NUM_HEADS,
-                                        invSqrtD, attnOutScale, 8);
+                h3_amx_flash_attn_sparse_pg((const __fp16 *)_bufQhm.contents,
+                                            (const __fp16 *)_bufKhm.contents,
+                                            (const __fp16 *)_bufVhm.contents,
+                                            NULL,
+                                            (__fp16 *)_bufQ.contents,
+                                            (__fp16 *)_bufAmxKPack.contents,
+                                            attnSeq, H3_NUM_HEADS, 0u, 0u, 0u, hGpu, H3_NUM_HEADS,
+                                            invSqrtD, attnOutScale, pgPtr, 8);
                 prof.ms_attn_amx = (h3_now_sec() - ta0) * 1e3;
             }
 
@@ -792,7 +803,8 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 
             struct FlashAttnParamsHost fp = {
                 attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, invSqrtD,
-                useSummaryKV ? logf(64.0f) : 0.0f, pinStartTok, 0u, attnOutScale
+                useSummaryKV ? logf(64.0f) : 0.0f, pinStartTok, 0u, attnOutScale,
+                _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e
             };
             id<MTLCommandBuffer> gpuCb = nil;
             if (hGpu > 0u) {
@@ -815,14 +827,14 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 
             if (hGpu < H3_NUM_HEADS) {
                 double ta0 = h3_now_sec();
-                h3_amx_flash_attn_sparse((const __fp16 *)_bufQhm.contents,
-                                         (const __fp16 *)_bufKhm.contents,
-                                         (const __fp16 *)_bufVhm.contents,
-                                         (const uint16_t *)_bufTopKIdx.contents,
-                                         (__fp16 *)_bufQ.contents,
-                                         (__fp16 *)_bufAmxKPack.contents,
-                                         attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, pinStartTok,
-                                         hGpu, H3_NUM_HEADS, invSqrtD, attnOutScale, 8);
+                h3_amx_flash_attn_sparse_pg((const __fp16 *)_bufQhm.contents,
+                                            (const __fp16 *)_bufKhm.contents,
+                                            (const __fp16 *)_bufVhm.contents,
+                                            (const uint16_t *)_bufTopKIdx.contents,
+                                            (__fp16 *)_bufQ.contents,
+                                            (__fp16 *)_bufAmxKPack.contents,
+                                            attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, pinStartTok,
+                                            hGpu, H3_NUM_HEADS, invSqrtD, attnOutScale, pgPtr, 8);
                 prof.ms_attn_amx = (h3_now_sec() - ta0) * 1e3;
             }
 

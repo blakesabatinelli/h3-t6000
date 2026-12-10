@@ -148,5 +148,9 @@ caffeinate -i uv run \
 - **Always include `non_diegetic_music: N/A`** unless you explicitly want background music.
 - **Frame counts must be `17n + 5` @ 24 fps:** `39` (`1.62 s`), `73` (`3.04 s`), `124` (`5.17 s`), `158` (`6.58 s`), `192` (`8.00 s`).
 - **Dimensions must be multiples of 32:** Vertical `384×640` (`--height 640 --width 384`), Horizontal `640×384` (`--height 384 --width 640`).
+- **Zero-cost prompt & motion quality controls (already enabled by default in `tools/h3_generate.py`):**
+  - `--prompt-gain 0.25` (annealed prompt-key logit boost on video queries in Steps 1–3; try `0.35–0.45` if a shot needs stronger adherence to text actions over keyframes, or `0.0` to disable).
+  - `--noise-corr 0.18` (on-manifold variance-preserving AR(1) temporal noise prior for cleaner background stability and pans; `0.0` for pure i.i.d. noise).
+  - `--riflex` (enabled by default; automatically rescales the intrinsic temporal RoPE frequency on clips longer than `124` frames / `5.2 s` to prevent late-clip repetition/slowdown on `158–192f` clips; `--no-riflex` disables).
 - **Useful debugging flags:** Add `--debug` for per-block activation/NaN logs, or `--no-ane` to force Dual-Silicon (`GPU+AMX`) fallback.
 - **Rebuild after C/Metal edits:** Run `make all` inside `h3-t6000/` before invoking `tools/h3_generate.py`.

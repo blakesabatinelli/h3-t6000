@@ -735,6 +735,10 @@ typedef struct {
     uint32_t        qt_begin, qt_end;
     float           inv_sqrt_d;
     float           out_scale;
+    uint32_t        prompt_k0;
+    uint32_t        prompt_k1;
+    uint32_t        prompt_q_end;
+    float           prompt_bias_log2e;
 } AmxFlashHeadJob;
 
 static void *amx_flash_head_thread(void *arg) {
@@ -831,16 +835,20 @@ static void *amx_flash_head_thread(void *arg) {
                 AMX_STZ(amx_ldst_op(2u * j, S_f16 + j * 64u, 1));
             }
 
-            // 2. Vectorized NEON Online Softmax + Inf-guard + O_f32 rescale + P -> Pp[64, 32] pack
+            // 2. Vectorized NEON Online Softmax + Inf-guard + Prompt-Key Gain + O_f32 rescale + P -> Pp[64, 32] pack
             const float32x4_t v_sc = vdupq_n_f32(log2e);
             const float32x4_t v_lo = vdupq_n_f32(-60000.0f);
             const float32x4_t v_hi = vdupq_n_f32(60000.0f);
+            const float pb_val = (job->prompt_bias_log2e != 0.0f && job->prompt_k0 < job->prompt_k1 &&
+                                  k0 + valid_k > job->prompt_k0 && k0 < job->prompt_k1)
+                                 ? job->prompt_bias_log2e : 0.0f;
             if (valid_k < 64u) memset(Pp + valid_k * 32u, 0, (64u - valid_k) * 32u * sizeof(__fp16));
             for (uint32_t r = 0; r < valid_q; ++r) {
                 const __fp16 *sr = S_f16 + r * 64u;
                 float s_buf[64];
                 float32x4_t vmax_v = vdupq_n_f32(-1e20f);
-                if (valid_k == 64u) {
+                const int row_pb = (pb_val != 0.0f && (q0 + r) < job->prompt_q_end);
+                if (valid_k == 64u && !row_pb) {
                     for (uint32_t c = 0; c < 64u; c += 8u) {
                         float16x8_t h = vld1q_f16(sr + c);
                         float32x4_t s0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h)),  v_sc), v_lo), v_hi);
@@ -852,6 +860,10 @@ static void *amx_flash_head_thread(void *arg) {
                 } else {
                     for (uint32_t c = 0; c < valid_k; ++c) {
                         float sv = (float)sr[c] * log2e;
+                        if (row_pb) {
+                            uint32_t ka = k0 + c;
+                            if (ka >= job->prompt_k0 && ka < job->prompt_k1) sv += pb_val;
+                        }
                         if (sv > 60000.0f) sv = 60000.0f;
                         if (sv < -60000.0f) sv = -60000.0f;
                         s_buf[c] = sv;
@@ -1017,13 +1029,14 @@ static void *amx_kpack_thread(void *arg) {
     return NULL;
 }
 
-void h3_amx_flash_attn_sparse(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
-                              const uint16_t *topk_idx,
-                              __fp16 *O_out, __fp16 *K_pack_scratch,
-                              uint32_t seq_len, uint32_t num_heads,
-                              uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
-                              uint32_t h_begin, uint32_t h_end,
-                              float inv_sqrt_d, float out_scale, int num_threads)
+void h3_amx_flash_attn_sparse_pg(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                                 const uint16_t *topk_idx,
+                                 __fp16 *O_out, __fp16 *K_pack_scratch,
+                                 uint32_t seq_len, uint32_t num_heads,
+                                 uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
+                                 uint32_t h_begin, uint32_t h_end,
+                                 float inv_sqrt_d, float out_scale,
+                                 const H3AmxPromptGain *pg, int num_threads)
 {
     if (h_begin >= h_end || seq_len == 0u) return;
     if (num_threads < 1) num_threads = 1;
@@ -1034,6 +1047,11 @@ void h3_amx_flash_attn_sparse(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp
 
     int nt_q = (num_threads > (int)qtiles) ? (int)qtiles : num_threads;
     int nt_k = (num_threads > (int)ktiles) ? (int)ktiles : num_threads;
+
+    const uint32_t pk0 = pg ? pg->prompt_k0 : 0u;
+    const uint32_t pk1 = pg ? pg->prompt_k1 : 0u;
+    const uint32_t pqe = pg ? pg->prompt_q_end : 0u;
+    const float    pbl = pg ? pg->prompt_bias_log2e : 0.0f;
 
     pthread_t threads[8];
     AmxKPackJob     kjobs[8];
@@ -1061,13 +1079,27 @@ void h3_amx_flash_attn_sparse(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp
         for (int t = 0; t < nt_q; ++t) {
             uint32_t cnt = qtiles / (uint32_t)nt_q + ((uint32_t)t < (qtiles % (uint32_t)nt_q) ? 1u : 0u);
             qjobs[t] = (AmxFlashHeadJob){ Q_h, K_pack_scratch, V_h, topk_idx, O_out, seq_len, num_heads, h,
-                                          pad_cubes, topk_cubes, pin_start_tok, qb, qb + cnt, inv_sqrt_d, out_scale };
+                                          pad_cubes, topk_cubes, pin_start_tok, qb, qb + cnt, inv_sqrt_d, out_scale,
+                                          pk0, pk1, pqe, pbl };
             qb += cnt;
         }
         for (int t = 1; t < nt_q; ++t) pthread_create(&threads[t], NULL, amx_flash_head_thread, &qjobs[t]);
         amx_flash_head_thread(&qjobs[0]);
         for (int t = 1; t < nt_q; ++t) pthread_join(threads[t], NULL);
     }
+}
+
+void h3_amx_flash_attn_sparse(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                              const uint16_t *topk_idx,
+                              __fp16 *O_out, __fp16 *K_pack_scratch,
+                              uint32_t seq_len, uint32_t num_heads,
+                              uint32_t pad_cubes, uint32_t topk_cubes, uint32_t pin_start_tok,
+                              uint32_t h_begin, uint32_t h_end,
+                              float inv_sqrt_d, float out_scale, int num_threads)
+{
+    h3_amx_flash_attn_sparse_pg(Q_hm, K_hm, V_hm, topk_idx, O_out, K_pack_scratch,
+                                seq_len, num_heads, pad_cubes, topk_cubes, pin_start_tok,
+                                h_begin, h_end, inv_sqrt_d, out_scale, NULL, num_threads);
 }
 
 void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,

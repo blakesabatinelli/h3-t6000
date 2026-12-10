@@ -12,14 +12,18 @@ struct RopePoolParams {
 
 struct FlashAttnParams {
     uint  seq_len;
-    uint  num_heads;     // 56
-    uint  num_cubes;     // padded cubes count
-    uint  topk_cubes;    // exact cubes per query cube
-    float inv_sqrt_d;    // 1 / sqrt(128)
-    float log_cube_size; // log(64.0) for compressed summary tail tokens
-    uint  pin_start_tok; // queries >= pin_start_tok (audio + text!) run 100% DENSE!
-    uint  head_offset;   // starting head index (enables GPU + Dual-AMX concurrent head split!)
-    float out_scale;     // Exact power-of-two downscale (e.g. 1/64 = 2^-6) to keep to_out overflow-free in FP16!
+    uint  num_heads;        // 56
+    uint  num_cubes;        // padded cubes count
+    uint  topk_cubes;       // exact cubes per query cube
+    float inv_sqrt_d;       // 1 / sqrt(128)
+    float log_cube_size;    // log(64.0) for compressed summary tail tokens
+    uint  pin_start_tok;    // queries >= pin_start_tok (audio + text!) run 100% DENSE!
+    uint  head_offset;      // starting head index (enables GPU + Dual-AMX concurrent head split!)
+    float out_scale;        // Exact power-of-two downscale (e.g. 1/64 = 2^-6) to keep to_out overflow-free in FP16!
+    uint  prompt_k0;        // Inclusive start key index for annealed prompt-key logit gain
+    uint  prompt_k1;        // Exclusive end key index for annealed prompt-key logit gain
+    uint  prompt_q_end;     // Apply prompt logit gain only on video queries (q0 < prompt_q_end)
+    float prompt_bias_log2e;// Logit bias * log2(e) (0.0 = disabled)
 };
 
 // ============================================================================
@@ -392,14 +396,17 @@ kernel void h3_flash_attn_dense(
     const float scale_log2e = p.inv_sqrt_d * LOG2E;
     const uint h_base = h * p.seq_len * 128u;
     device const half *Q_sg = Q_hm + h_base + q0 * 128u;
+    const bool apply_pb = (p.prompt_bias_log2e != 0.0f) && (p.prompt_k0 < p.prompt_k1) && (q0 < p.prompt_q_end);
 
     for (uint k0 = 0; k0 < p.seq_len; k0 += 32u) {
         uint valid = min(32u, p.seq_len - k0);
+        uint k_abs = k0 + lane;
+        float k_bias = (apply_pb && k_abs >= p.prompt_k0 && k_abs < p.prompt_k1) ? p.prompt_bias_log2e : 0.0f;
         flash_attn_step_direct_bk32(Q_sg,
                                     K_hm + h_base + k0 * 128u,
                                     V_hm + h_base + k0 * 128u,
                                     Os_sg, S_sg, P_sg, row_m, row_l,
-                                    valid, 0u, scale_log2e, 0.0f, lane);
+                                    valid, 0u, scale_log2e, k_bias, lane);
     }
 
     const uint out_stride = p.num_heads * 128u;
@@ -480,24 +487,29 @@ kernel void h3_flash_attn_nope32_sparse(
         #pragma unroll
         for (uint i = 0; i < 16u; ++i) sel_mask[i] = 0u;
 
+        const bool apply_pb = (p.prompt_bias_log2e != 0.0f) && (p.prompt_k0 < p.prompt_k1) && (q0 < p.prompt_q_end);
         for (uint ti = 0; ti < p.topk_cubes; ++ti) {
             uint k_cube = (uint)sel[ti];
             if (k_cube >= real_cubes) continue;
             if (k_cube < 512u) sel_mask[k_cube >> 5u] |= (1u << (k_cube & 31u));
             uint k0 = k_cube * 64u;
             uint v0 = min(32u, p.seq_len - k0);
+            uint ka0 = k0 + lane;
+            float kb0 = (apply_pb && ka0 >= p.prompt_k0 && ka0 < p.prompt_k1) ? p.prompt_bias_log2e : 0.0f;
             flash_attn_step_direct_bk32(Q_sg,
                                         K_hm + h_base + k0 * 128u,
                                         V_hm + h_base + k0 * 128u,
                                         Os_sg, S_sg, P_sg, row_m, row_l,
-                                        v0, 0u, scale_log2e, 0.0f, lane);
+                                        v0, 0u, scale_log2e, kb0, lane);
             if (k0 + 32u < p.seq_len) {
                 uint v1 = min(32u, p.seq_len - (k0 + 32u));
+                uint ka1 = k0 + 32u + lane;
+                float kb1 = (apply_pb && ka1 >= p.prompt_k0 && ka1 < p.prompt_k1) ? p.prompt_bias_log2e : 0.0f;
                 flash_attn_step_direct_bk32(Q_sg,
                                             K_hm + h_base + (k0 + 32u) * 128u,
                                             V_hm + h_base + (k0 + 32u) * 128u,
                                             Os_sg, S_sg, P_sg, row_m, row_l,
-                                            v1, 0u, scale_log2e, 0.0f, lane);
+                                            v1, 0u, scale_log2e, kb1, lane);
             }
         }
 

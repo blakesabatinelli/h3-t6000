@@ -640,8 +640,10 @@ int main(int argc, const char **argv) {
             NSError *es = nil;
             id<MTLComputePipelineState> pSp = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"h3_flash_attn_nope32_sparse"] error:&es];
             id<MTLCommandQueue> qs = [dev newCommandQueue];
-            struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc; } fp = {
-                S_sp, H_sp, C_sp, K_sp, inv_sd, 0.0f, PIN_sp, 0u, out_sc
+            const float pb_log2e = 0.35f * 1.4426950408889634f;
+            struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
+                     uint32_t pk0, pk1, pqe; float pbl; } fp = {
+                S_sp, H_sp, C_sp, K_sp, inv_sd, 0.0f, PIN_sp, 0u, out_sc, 400u, 460u, PIN_sp, pb_log2e
             };
             id<MTLCommandBuffer> cb = [qs commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -653,8 +655,9 @@ int main(int argc, const char **argv) {
             [enc dispatchThreadgroups:MTLSizeMake(H_sp, (S_sp + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
 
-            h3_amx_flash_attn_sparse(qp, kp, vp, ti, (__fp16 *)bOA.contents, kpack,
-                                     S_sp, H_sp, C_sp, K_sp, PIN_sp, 0u, H_sp, inv_sd, out_sc, 8);
+            H3AmxPromptGain pg_test = { 400u, 460u, PIN_sp, pb_log2e };
+            h3_amx_flash_attn_sparse_pg(qp, kp, vp, ti, (__fp16 *)bOA.contents, kpack,
+                                        S_sp, H_sp, C_sp, K_sp, PIN_sp, 0u, H_sp, inv_sd, out_sc, &pg_test, 8);
 
             double sq = 0.0, ref = 0.0, mx = 0.0;
             const __fp16 *og = (const __fp16 *)bOG.contents, *oa = (const __fp16 *)bOA.contents;

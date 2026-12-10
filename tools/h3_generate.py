@@ -130,6 +130,10 @@ def main():
     ap.add_argument("--dit", type=str, default=None, help="Explicit path to .h3m1 file (W4 or W8)")
     ap.add_argument("--ode-beta", type=float, default=0.0, help="Frontier 1: IF-AB2-u curvature weight (0=Euler, 0.35..1.0=AB2)")
     ap.add_argument("--knot-gamma", type=float, default=1.0, help="Frontier 1: Variational knot exponent (1.0=uniform, 1.4=variational)")
+    ap.add_argument("--prompt-gain", type=float, default=0.25, help="Annealed prompt-key logit boost on video queries in Steps 1-3 (0=off, default 0.25)")
+    ap.add_argument("--noise-corr", type=float, default=0.18, help="Variance-preserving AR(1) temporal noise correlation (0=i.i.d., default 0.18)")
+    ap.add_argument("--riflex", action="store_true", default=True, help="Enable RIFLEx temporal RoPE scaling on >5.2s (>124f) clips (default on)")
+    ap.add_argument("--no-riflex", dest="riflex", action="store_false", help="Disable RIFLEx temporal RoPE scaling")
     # Optional Stage 2B: 2-Stage Hires Latent Refinement (works for BOTH text-only & keyframe-anchored!)
     ap.add_argument("--hires-height", type=int, default=0, help="Optional Stage 2B hires height (e.g. 960 vertical or 576 landscape)")
     ap.add_argument("--hires-width", type=int, default=0, help="Optional Stage 2B hires width (e.g. 576 vertical or 960 landscape)")
@@ -262,7 +266,11 @@ def main():
             "--sparse-pct", str(args.sparse_pct),
             "--ode-beta", str(args.ode_beta),
             "--knot-gamma", str(args.knot_gamma),
+            "--prompt-gain", str(args.prompt_gain),
+            "--noise-corr", str(args.noise_corr),
         ]
+        if args.riflex:
+            dit_cmd.append("--riflex")
         dit_cmd += kf_args + text_tag_args
         if args.debug:
             dit_cmd.append("--debug")

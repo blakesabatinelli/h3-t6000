@@ -65,8 +65,12 @@ typedef struct {
                      enableAne:(BOOL)enableAne;
 
 @property (nonatomic, readonly) BOOL aneActive;
-@property (nonatomic) uint32_t modSlots; // 3 (default: vid/txt/aud) or 4 (adaptive hires: fg/txt/aud/bg!)
+@property (nonatomic) uint32_t modSlots; // 3 (base), 4 (hires OR kf), 5 (kf-anchored adaptive hires!)
 @property (nonatomic) BOOL debugCheckStages; // When YES, checks each intermediate stage for non-finite values!
+@property (nonatomic) uint32_t promptKeyStart;   // Inclusive key index for annealed prompt-key logit gain
+@property (nonatomic) uint32_t promptKeyEnd;     // Exclusive key index for annealed prompt-key logit gain
+@property (nonatomic) uint32_t promptQueryEnd;   // Apply prompt logit gain only on video queries (< promptQueryEnd)
+@property (nonatomic) float    promptLogitGain;  // Natural logit bias on prompt keys (0.0 = off)
 
 // Execute one complete MiniMaxH3TransformerBlock over packed sequence H[seq_len, 5376] (in-place)
 //   sparse_topk == 0  -> exact dense FlashAttention-2

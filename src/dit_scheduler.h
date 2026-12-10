@@ -86,6 +86,12 @@ void h3_layout_build(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32
 void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
                         uint32_t num_audio, uint32_t num_text, int coarse_2x2,
                         uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag);
+
+// Extended layout builder supporting RIFLEx intrinsic temporal frequency rescaling for long clips (>5.2s / 124f)!
+void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
+                           uint32_t num_audio, uint32_t num_text, int coarse_2x2,
+                           uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag,
+                           int riflex);
 void h3_layout_free(H3PackedLayout *L);
 
 // Pack keyframe conditioning latents into transformer rows, noised to the keyframe level:

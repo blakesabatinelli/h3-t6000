@@ -71,13 +71,15 @@ static int cmp_morton(const void *a, const void *b) {
     return (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
 }
 
-static void fill_rope_row(float *rope_cos, float *rope_sin, const float *inv_freq,
+static void fill_rope_row(float *rope_cos, float *rope_sin,
+                          const float *inv_freq_t, const float *inv_freq_s,
                           uint32_t s, float ct, float ch, float cw)
 {
     float coords[3] = { ct, ch, cw };
     for (int ax = 0; ax < 3; ++ax) {
+        const float *invf = (ax == 0) ? inv_freq_t : inv_freq_s;
         for (int f = 0; f < 16; ++f) {
-            float ang = coords[ax] * inv_freq[f];
+            float ang = coords[ax] * invf[f];
             int k = ax * 16 + f;
             float cv = cosf(ang), sv = sinf(ang);
             rope_cos[(size_t)s * 96u + k]      = cv;
@@ -91,12 +93,21 @@ static void fill_rope_row(float *rope_cos, float *rope_sin, const float *inv_fre
 void h3_layout_build(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
                      uint32_t num_audio, uint32_t num_text, int coarse_2x2)
 {
-    h3_layout_build_kf(L, T_lat, H_patch, W_patch, num_audio, num_text, coarse_2x2, 0u, NULL, 0u);
+    h3_layout_build_kf_ex(L, T_lat, H_patch, W_patch, num_audio, num_text, coarse_2x2, 0u, NULL, 0u, 0);
 }
 
 void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
                         uint32_t num_audio, uint32_t num_text, int coarse_2x2,
                         uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag)
+{
+    h3_layout_build_kf_ex(L, T_lat, H_patch, W_patch, num_audio, num_text, coarse_2x2,
+                          num_keyframes, anchor_is_last, keyframe_tag, 0);
+}
+
+void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
+                           uint32_t num_audio, uint32_t num_text, int coarse_2x2,
+                           uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag,
+                           int riflex)
 {
     memset(L, 0, sizeof(*L));
     if (coarse_2x2 || anchor_is_last == NULL) num_keyframes = 0u;
@@ -170,9 +181,19 @@ void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uin
         t_acc += (5.0 / 3.0) * FPER_LAT[t % 5u];
     }
 
-    float inv_freq[16];
+    float inv_freq_s[16], inv_freq_t[16];
     for (int f = 0; f < 16; ++f) {
-        inv_freq[f] = 1.0f / powf(10000.0f, (float)(2 * f) / 32.0f);
+        inv_freq_s[f] = 1.0f / powf(10000.0f, (float)(2 * f) / 32.0f);
+        inv_freq_t[f] = inv_freq_s[f];
+    }
+    // RIFLEx (ICML 2025): For extended clips (>5.2s / 124f, rotary span L_t > 210), rescale ONLY
+    // the intrinsic temporal frequency k*=6 (native period 198.7) so phase stays strictly < 2*pi,
+    // eliminating late-clip periodic motion slowdown/looping while preserving spatial & AV sync!
+    if (riflex && T_lat > 1u) {
+        double L_t = t_grid[T_lat - 1u] - t_grid[0];
+        if (L_t > 210.0) {
+            inv_freq_t[6] = (float)(0.9 * 2.0 * M_PI / L_t);
+        }
     }
 
     // 1. Video tokens in 3D Morton order (tag 0) with exact aspect-normalized MM-RoPE coords!
@@ -193,7 +214,7 @@ void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uin
             fw = w_grid[w];
         }
         L->token_tags[m] = 0u;
-        fill_rope_row(L->rope_cos, L->rope_sin, inv_freq, m, (float)t_grid[t], (float)fh, (float)fw);
+        fill_rope_row(L->rope_cos, L->rope_sin, inv_freq_t, inv_freq_s, m, (float)t_grid[t], (float)fh, (float)fw);
     }
 
     // 2. Stereo Audio tokens (tag 2, channel-major, exact clock & width extremes!)
@@ -205,7 +226,7 @@ void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uin
         double ft   = (double)num_text + (double)at;
         double fw   = (ch == 0u) ? w_grid[0] : w_grid[W_patch - 1u];
         L->token_tags[s] = 2u;
-        fill_rope_row(L->rope_cos, L->rope_sin, inv_freq, s, (float)ft, 0.0f, (float)fw);
+        fill_rope_row(L->rope_cos, L->rope_sin, inv_freq_t, inv_freq_s, s, (float)ft, 0.0f, (float)fw);
     }
 
     // 3. Text tokens (tag 1, sit on time axis at 0..num_text-1!) + any trailing padding
@@ -213,7 +234,7 @@ void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uin
         uint32_t s = L->num_video + num_audio + k;
         L->token_tags[s] = 1u;
         float ft = (k < num_text) ? (float)k : 0.0f;
-        fill_rope_row(L->rope_cos, L->rope_sin, inv_freq, s, ft, 0.0f, 0.0f);
+        fill_rope_row(L->rope_cos, L->rope_sin, inv_freq_t, inv_freq_s, s, ft, 0.0f, 0.0f);
     }
 
     // 4. Keyframe conditioning rows (fl2va): one full frame of patches per keyframe, all at one rotary time.
@@ -228,7 +249,7 @@ void h3_layout_build_kf(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uin
                 for (uint32_t w = 0; w < W_patch; ++w) {
                     uint32_t s = L->keyframe_row_start + i * kf_rows_per_frame + h * W_patch + w;
                     L->token_tags[s] = keyframe_tag;
-                    fill_rope_row(L->rope_cos, L->rope_sin, inv_freq, s, (float)anchor, (float)h_grid[h], (float)w_grid[w]);
+                    fill_rope_row(L->rope_cos, L->rope_sin, inv_freq_t, inv_freq_s, s, (float)anchor, (float)h_grid[h], (float)w_grid[w]);
                 }
             }
         }
