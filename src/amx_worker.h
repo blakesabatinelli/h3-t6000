@@ -54,6 +54,15 @@ void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp1
                              uint32_t h_begin, uint32_t h_end,
                              float inv_sqrt_d, float out_scale, int num_threads);
 
+// Bare-Metal 8-Thread Dual-AMX Exact Dense FlashAttention-2 for D=64 (MiniMax-H3 36L ViT VisualVAE!)
+//   Executes independent (tile, head) slices [task_begin .. task_end) from batched [N_tasks, S, 64]
+//   head-major Q/K/V into packed row-major O_out[batch, S, heads * 64]! Zero per-head barrier sync!
+void h3_amx_flash_attn_d64(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                           __fp16 *O_out,
+                           uint32_t seq_len, uint32_t num_heads,
+                           uint32_t task_begin, uint32_t task_end,
+                           float inv_sqrt_d, int num_threads);
+
 typedef struct {
     uint32_t prompt_k0;
     uint32_t prompt_k1;

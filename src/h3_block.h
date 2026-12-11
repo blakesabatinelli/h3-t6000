@@ -43,6 +43,7 @@ typedef struct {
     double ms_attn;
     double ms_attn_gpu;
     double ms_attn_amx;
+    double ms_attn_ane;
     double ms_out_proj;
     double ms_norm2;
     double ms_ffn_swiglu;
@@ -51,6 +52,7 @@ typedef struct {
     double ms_lin_ane;
     double ms_total;
     uint32_t attn_gpu_heads;
+    uint32_t attn_ane_heads;
     uint32_t lin_m_gpu;
     uint32_t lin_m_ane;
     uint32_t lin_m_amx;
@@ -65,6 +67,7 @@ typedef struct {
                      enableAne:(BOOL)enableAne;
 
 @property (nonatomic, readonly) BOOL aneActive;
+@property (nonatomic) BOOL enableAneAttn; // Tri-Silicon Direct ANE Exact Dense FlashAttn-2 (GPU+AMX+ANE!)
 @property (nonatomic) uint32_t modSlots; // 3 (base), 4 (hires OR kf), 5 (kf-anchored adaptive hires!)
 @property (nonatomic) BOOL debugCheckStages; // When YES, checks each intermediate stage for non-finite values!
 @property (nonatomic) uint32_t promptKeyStart;   // Inclusive key index for annealed prompt-key logit gain

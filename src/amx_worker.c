@@ -4,8 +4,116 @@
 #include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
+
+// ============================================================================
+// Persistent 8-Thread USER_INTERACTIVE Worker Pool (Zero per-slab pthread churn!)
+//   Workers 1..7 stay hot across all 11,600+ slabs/heads per clip; spin briefly
+//   (~200 us) for <1 us wakeup during active steps, then sleep cleanly on condvar.
+// ============================================================================
+typedef void *(*H3PoolFn)(void *);
+
+typedef struct {
+    pthread_t        threads[7];
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv;
+    _Atomic uint64_t gen;
+    _Atomic int      active_workers; // number of background workers (n_threads - 1)
+    _Atomic int      done_count;
+    _Atomic int      sleeping;
+    int              initialized;
+    H3PoolFn         fn;
+    void            *arg_ptrs[8];
+} H3AmxPool;
+
+static H3AmxPool g_amx_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
+};
+
+static void *amx_pool_worker(void *arg) {
+    int id = (int)(intptr_t)arg; // 1..7
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    uint64_t my_gen = 0;
+    for (;;) {
+        uint64_t cur = atomic_load_explicit(&g_amx_pool.gen, memory_order_acquire);
+        if (cur == my_gen) {
+            int spun = 0;
+            while ((cur = atomic_load_explicit(&g_amx_pool.gen, memory_order_acquire)) == my_gen && spun < 4000) {
+                __asm__ volatile("yield");
+                spun++;
+            }
+            if (cur == my_gen) {
+                pthread_mutex_lock(&g_amx_pool.mu);
+                atomic_fetch_add_explicit(&g_amx_pool.sleeping, 1, memory_order_seq_cst);
+                while ((cur = atomic_load_explicit(&g_amx_pool.gen, memory_order_seq_cst)) == my_gen) {
+                    pthread_cond_wait(&g_amx_pool.cv, &g_amx_pool.mu);
+                }
+                atomic_fetch_sub_explicit(&g_amx_pool.sleeping, 1, memory_order_seq_cst);
+                pthread_mutex_unlock(&g_amx_pool.mu);
+            }
+        }
+        my_gen = cur;
+        int n_bg = atomic_load_explicit(&g_amx_pool.active_workers, memory_order_relaxed);
+        if (id <= n_bg) {
+            g_amx_pool.fn(g_amx_pool.arg_ptrs[id]);
+        }
+        atomic_fetch_add_explicit(&g_amx_pool.done_count, 1, memory_order_release);
+    }
+    return NULL;
+}
+
+static void amx_pool_ensure_init(void) {
+    if (__builtin_expect(g_amx_pool.initialized, 1)) return;
+    pthread_mutex_lock(&g_amx_pool.mu);
+    if (!g_amx_pool.initialized) {
+        atomic_init(&g_amx_pool.gen, 0);
+        atomic_init(&g_amx_pool.active_workers, 0);
+        atomic_init(&g_amx_pool.done_count, 0);
+        atomic_init(&g_amx_pool.sleeping, 0);
+        for (int i = 1; i < 8; ++i) {
+            pthread_create(&g_amx_pool.threads[i - 1], NULL, amx_pool_worker, (void *)(intptr_t)i);
+        }
+        g_amx_pool.initialized = 1;
+    }
+    pthread_mutex_unlock(&g_amx_pool.mu);
+}
+
+static void amx_pool_run(H3PoolFn fn, void *jobs_base, size_t job_stride, int num_threads) {
+    if (num_threads <= 1) {
+        fn(jobs_base);
+        return;
+    }
+    if (num_threads > 8) num_threads = 8;
+    amx_pool_ensure_init();
+
+    const int n_bg = num_threads - 1;
+    g_amx_pool.fn = fn;
+    for (int t = 0; t < num_threads; ++t) {
+        g_amx_pool.arg_ptrs[t] = (uint8_t *)jobs_base + (size_t)t * job_stride;
+    }
+    atomic_store_explicit(&g_amx_pool.active_workers, n_bg, memory_order_relaxed);
+    atomic_store_explicit(&g_amx_pool.done_count, 0, memory_order_relaxed);
+
+    // Dekker seq_cst fence guarantees no sleeping worker misses the wakeup!
+    atomic_fetch_add_explicit(&g_amx_pool.gen, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&g_amx_pool.sleeping, memory_order_seq_cst) > 0) {
+        pthread_mutex_lock(&g_amx_pool.mu);
+        pthread_cond_broadcast(&g_amx_pool.cv);
+        pthread_mutex_unlock(&g_amx_pool.mu);
+    }
+
+    // Run slot 0 on calling thread
+    fn(g_amx_pool.arg_ptrs[0]);
+
+    // Strict full-generation barrier across all 7 persistent workers
+    while (atomic_load_explicit(&g_amx_pool.done_count, memory_order_acquire) < 7) {
+        __asm__ volatile("yield");
+    }
+}
 
 // ============================================================================
 // Apple M1 (AMX v2) Undocumented AArch64 Coprocessor Macros (corsix/amx spec)
@@ -207,7 +315,6 @@ static void run_amx_f16_dispatch(const __fp16 *A_pack, const __fp16 *B, __fp16 *
     const uint32_t mtiles = M / 32u;
     if ((uint32_t)num_threads > mtiles) num_threads = (int)mtiles;
 
-    pthread_t threads[8];
     AmxF16Job jobs[8];
 
     uint32_t base = 0;
@@ -217,13 +324,7 @@ static void run_amx_f16_dispatch(const __fp16 *A_pack, const __fp16 *B, __fp16 *
         base += count;
     }
 
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_create(&threads[t], NULL, amx_f16_thread, &jobs[t]);
-    }
-    amx_f16_thread(&jobs[0]);
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_join(threads[t], NULL);
-    }
+    amx_pool_run(amx_f16_thread, jobs, sizeof(AmxF16Job), num_threads);
 }
 
 void h3_amx_gemm_f16(const __fp16 *A_pack, const __fp16 *B, __fp16 *C,
@@ -373,7 +474,6 @@ void h3_amx_gemm_f16_kchunk(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *
     if ((uint32_t)num_threads > mtiles) num_threads = (int)mtiles;
     if (ldC == 0u) ldC = N;
 
-    pthread_t threads[8];
     AmxF16Job jobs[8];
 
     uint32_t base = 0;
@@ -383,13 +483,7 @@ void h3_amx_gemm_f16_kchunk(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *
         base += count;
     }
 
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_create(&threads[t], NULL, amx_f16_kchunk_thread, &jobs[t]);
-    }
-    amx_f16_kchunk_thread(&jobs[0]);
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_join(threads[t], NULL);
-    }
+    amx_pool_run(amx_f16_kchunk_thread, jobs, sizeof(AmxF16Job), num_threads);
 }
 
 // ============================================================================
@@ -470,7 +564,6 @@ void h3_amx_gemm_f16_acc32(const __fp16 *A_pack, const __fp16 *B, float *C_f32,
     const uint32_t mtiles = M / 32u;
     if ((uint32_t)num_threads > mtiles) num_threads = (int)mtiles;
 
-    pthread_t threads[8];
     AmxF16Acc32Job jobs[8];
 
     uint32_t base = 0;
@@ -480,13 +573,7 @@ void h3_amx_gemm_f16_acc32(const __fp16 *A_pack, const __fp16 *B, float *C_f32,
         base += count;
     }
 
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_create(&threads[t], NULL, amx_f16_acc32_thread, &jobs[t]);
-    }
-    amx_f16_acc32_thread(&jobs[0]);
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_join(threads[t], NULL);
-    }
+    amx_pool_run(amx_f16_acc32_thread, jobs, sizeof(AmxF16Acc32Job), num_threads);
 }
 
 void h3_accelerate_sgemm(const float *A, const float *B, float *C,
@@ -675,7 +762,6 @@ void h3_nope32_scout_amx(const __fp16 *Q_nope_pack, const __fp16 *K_nope_pack,
     if (real_cubes == 0u || real_cubes > pad_cubes) real_cubes = pad_cubes;
     if (topk > real_cubes) topk = real_cubes;
 
-    pthread_t threads[8];
     NopeScoutAmxJob jobs[8];
 
     uint32_t base = 0;
@@ -686,13 +772,7 @@ void h3_nope32_scout_amx(const __fp16 *Q_nope_pack, const __fp16 *K_nope_pack,
         base += count;
     }
 
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_create(&threads[t], NULL, nope32_scout_amx_thread, &jobs[t]);
-    }
-    nope32_scout_amx_thread(&jobs[0]);
-    for (int t = 1; t < num_threads; ++t) {
-        pthread_join(threads[t], NULL);
-    }
+    amx_pool_run(nope32_scout_amx_thread, jobs, sizeof(NopeScoutAmxJob), num_threads);
 }
 
 // ============================================================================
@@ -788,7 +868,6 @@ void h3_svgear_select_topk_cpu(const float *err_scores, uint16_t *topk_idx,
     if (real_cubes == 0u || real_cubes > pad_cubes) real_cubes = pad_cubes;
     if (topk > real_cubes) topk = real_cubes;
 
-    pthread_t threads[8];
     EarSelectJob jobs[8];
     uint32_t base = 0;
     for (int t = 0; t < num_threads; ++t) {
@@ -796,9 +875,7 @@ void h3_svgear_select_topk_cpu(const float *err_scores, uint16_t *topk_idx,
         jobs[t] = (EarSelectJob){ err_scores, topk_idx, pad_cubes, real_cubes, pin_start_cube, topk, base, base + cnt };
         base += cnt;
     }
-    for (int t = 1; t < num_threads; ++t) pthread_create(&threads[t], NULL, svgear_select_thread, &jobs[t]);
-    svgear_select_thread(&jobs[0]);
-    for (int t = 1; t < num_threads; ++t) pthread_join(threads[t], NULL);
+    amx_pool_run(svgear_select_thread, jobs, sizeof(EarSelectJob), num_threads);
 }
 
 // ============================================================================
@@ -826,10 +903,55 @@ static inline float32x4_t neon_exp2_f32(float32x4_t x) {
     return vmulq_f32(p, pow2n);
 }
 
+static inline void neon_transpose_8x8_f16(const __fp16 *src, size_t src_stride,
+                                          __fp16 *dst, size_t dst_stride)
+{
+    uint16x8_t r0 = vld1q_u16((const uint16_t *)(src + 0u * src_stride));
+    uint16x8_t r1 = vld1q_u16((const uint16_t *)(src + 1u * src_stride));
+    uint16x8_t r2 = vld1q_u16((const uint16_t *)(src + 2u * src_stride));
+    uint16x8_t r3 = vld1q_u16((const uint16_t *)(src + 3u * src_stride));
+    uint16x8_t r4 = vld1q_u16((const uint16_t *)(src + 4u * src_stride));
+    uint16x8_t r5 = vld1q_u16((const uint16_t *)(src + 5u * src_stride));
+    uint16x8_t r6 = vld1q_u16((const uint16_t *)(src + 6u * src_stride));
+    uint16x8_t r7 = vld1q_u16((const uint16_t *)(src + 7u * src_stride));
+
+    uint16x8_t a0 = vtrn1q_u16(r0, r1), a1 = vtrn2q_u16(r0, r1);
+    uint16x8_t a2 = vtrn1q_u16(r2, r3), a3 = vtrn2q_u16(r2, r3);
+    uint16x8_t a4 = vtrn1q_u16(r4, r5), a5 = vtrn2q_u16(r4, r5);
+    uint16x8_t a6 = vtrn1q_u16(r6, r7), a7 = vtrn2q_u16(r6, r7);
+
+    uint32x4_t b0 = vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
+    uint32x4_t b1 = vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
+    uint32x4_t b2 = vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
+    uint32x4_t b3 = vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
+    uint32x4_t b4 = vtrn1q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
+    uint32x4_t b5 = vtrn2q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
+    uint32x4_t b6 = vtrn1q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
+    uint32x4_t b7 = vtrn2q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
+
+    uint64x2_t c0 = vtrn1q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4));
+    uint64x2_t c4 = vtrn2q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4));
+    uint64x2_t c1 = vtrn1q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6));
+    uint64x2_t c5 = vtrn2q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6));
+    uint64x2_t c2 = vtrn1q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5));
+    uint64x2_t c6 = vtrn2q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5));
+    uint64x2_t c3 = vtrn1q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7));
+    uint64x2_t c7 = vtrn2q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7));
+
+    vst1q_u16((uint16_t *)(dst + 0u * dst_stride), vreinterpretq_u16_u64(c0));
+    vst1q_u16((uint16_t *)(dst + 1u * dst_stride), vreinterpretq_u16_u64(c1));
+    vst1q_u16((uint16_t *)(dst + 2u * dst_stride), vreinterpretq_u16_u64(c2));
+    vst1q_u16((uint16_t *)(dst + 3u * dst_stride), vreinterpretq_u16_u64(c3));
+    vst1q_u16((uint16_t *)(dst + 4u * dst_stride), vreinterpretq_u16_u64(c4));
+    vst1q_u16((uint16_t *)(dst + 5u * dst_stride), vreinterpretq_u16_u64(c5));
+    vst1q_u16((uint16_t *)(dst + 6u * dst_stride), vreinterpretq_u16_u64(c6));
+    vst1q_u16((uint16_t *)(dst + 7u * dst_stride), vreinterpretq_u16_u64(c7));
+}
+
 typedef struct {
     const __fp16   *Q_h;     // [S, 128]
     const __fp16   *K_pack;  // [K_tiles, 128, 64]
-    const __fp16   *V_h;     // [S, 128]
+    const __fp16   *V_pack;  // [K_tiles, 2, 64, 64] sequential 128B AMX panels (pre-padded!)
     const uint16_t *topk_idx; // Optional: [H, pad_cubes, topk_cubes] (NULL = dense!)
     const __fp16   *K_sum_h; // Optional SVG-EAR centroids [pad_cubes, 128]
     const __fp16   *V_sum_h; // Optional SVG-EAR centroids [pad_cubes, 128]
@@ -863,9 +985,10 @@ static void *amx_flash_head_thread(void *arg) {
     // 100% L1D-resident working tiles (~52 KB << 128 KB L1D!)
     __attribute__((aligned(128))) __fp16 Qp[128 * 32];     // 8 KB
     __attribute__((aligned(128))) __fp16 S_f16[32 * 64];   // 4 KB
-    __attribute__((aligned(128))) __fp16 Pp[64 * 32];      // 4 KB
+    __attribute__((aligned(128))) __fp16 P_row[32 * 64];   // 4 KB contiguous NEON output
+    __attribute__((aligned(128))) __fp16 Pp[64 * 32];      // 4 KB NEON-transposed AMX input
     __attribute__((aligned(128))) __fp16 dO_f16[32 * 64];  // 4 KB
-    __attribute__((aligned(128))) __fp16 V_pad[64 * 128];  // 16 KB (used only on partial last tile)
+    __attribute__((aligned(128))) __fp16 V_pad[64 * 128];  // 16 KB (used only by EAR centroid tail)
     __attribute__((aligned(128))) float  O_f32[32 * 128];  // 16 KB
     __attribute__((aligned(64)))  float  row_m[32];
     __attribute__((aligned(64)))  float  row_l[32];
@@ -876,13 +999,23 @@ static void *amx_flash_head_thread(void *arg) {
         const uint32_t q0 = qt * 32u;
         const uint32_t valid_q = (q0 + 32u <= S) ? 32u : (S - q0);
 
-        // Pack & pre-scale Q[q0..q0+31, 0..127] * (1/sqrt(128)) -> Qp[128, 32]!
-        // Keeps AMX_FMA16 Q@K^T 11.3x smaller so L49 (norm_q=34, norm_k=37) NEVER overflows FP16!
-        memset(Qp, 0, sizeof(Qp));
+        // Pack & pre-scale Q[q0..q0+31, 0..127] * (1/sqrt(128)) -> Qp[128, 32] via NEON 8x8 transpose!
+        __attribute__((aligned(128))) __fp16 Q_sc[32 * 128];
+        const float32x4_t v_isd = vdupq_n_f32(inv_sd);
         for (uint32_t r = 0; r < valid_q; ++r) {
             const __fp16 *qr = job->Q_h + (size_t)(q0 + r) * 128u;
-            for (uint32_t d = 0; d < 128u; ++d) {
-                Qp[d * 32u + r] = (__fp16)((float)qr[d] * inv_sd);
+            __fp16       *qd = Q_sc + r * 128u;
+            for (uint32_t d = 0; d < 128u; d += 8u) {
+                float16x8_t h = vld1q_f16(qr + d);
+                float16x4_t lo = vcvt_f16_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h)),  v_isd));
+                float16x4_t hi = vcvt_f16_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h)), v_isd));
+                vst1q_f16(qd + d, vcombine_f16(lo, hi));
+            }
+        }
+        if (valid_q < 32u) memset(Q_sc + valid_q * 128u, 0, (32u - valid_q) * 128u * sizeof(__fp16));
+        for (uint32_t rb = 0; rb < 32u; rb += 8u) {
+            for (uint32_t db = 0; db < 128u; db += 8u) {
+                neon_transpose_8x8_f16(Q_sc + rb * 128u + db, 128u, Qp + db * 32u + rb, 32u);
             }
         }
 
@@ -897,62 +1030,231 @@ static void *amx_flash_head_thread(void *arg) {
             : NULL;
         const uint32_t num_iters = is_sparse ? job->topk_cubes : ktiles;
 
-        for (uint32_t it = 0; it < num_iters; ++it) {
+        // Fast exact-dense BK=128 double-K path: halves AMX_STZ, O_f32 rescaling, and NEON FP32 flushes!
+        __attribute__((aligned(128))) __fp16 S_f16_1[32 * 64];
+        __attribute__((aligned(128))) __fp16 P_row_1[32 * 64];
+        __attribute__((aligned(128))) __fp16 Pp_1[64 * 32];
+
+        for (uint32_t it = 0; it < num_iters; ) {
             const uint32_t kt = is_sparse ? (uint32_t)sel[it] : it;
-            if (kt >= ktiles) continue;
+            if (kt >= ktiles) { it++; continue; }
             const uint32_t k0 = kt * 64u;
             const uint32_t valid_k = (k0 + 64u <= S) ? 64u : (S - k0);
-            const __fp16 *Kp = job->K_pack + (size_t)kt * 128u * 64u;
+            uint32_t kt1 = ktiles;
+            if (it + 1u < num_iters) kt1 = is_sparse ? (uint32_t)sel[it + 1u] : (it + 1u);
+            const int do_pair = (kt1 < ktiles && valid_k == 64u && (kt1 * 64u + 64u <= S) &&
+                                 (job->prompt_bias_log2e == 0.0f || !is_sparse));
 
-            // 1. S_f16[32 x 64] = Q[32 x 128] @ K[64 x 128]^T via AMX_FMA16!
-            AMX_LDY(amx_ldst_op(0, Qp,        1));
-            AMX_LDY(amx_ldst_op(2, Qp + 64u,  1));
-            AMX_LDX(amx_ldst_op(0, Kp,        1));
-            AMX_LDX(amx_ldst_op(2, Kp + 64u,  1));
-            AMX_LDX(amx_ldst_op(4, Kp + 128u, 1));
-            AMX_LDX(amx_ldst_op(6, Kp + 192u, 1));
+            // 1. S_f16[32 x 64] = Q @ K[kt]^T (+ S_f16_1 = Q @ K[kt1]^T when do_pair!)
+            const uint32_t pair_n = do_pair ? 2u : 1u;
+            for (uint32_t pi = 0; pi < pair_n; ++pi) {
+                const uint32_t kti = (pi == 0u) ? kt : kt1;
+                const __fp16 *Kp = job->K_pack + (size_t)kti * 128u * 64u;
+                __fp16 *S_dst = (pi == 0u) ? S_f16 : S_f16_1;
+                AMX_LDY(amx_ldst_op(0, Qp,        1));
+                AMX_LDY(amx_ldst_op(2, Qp + 64u,  1));
+                AMX_LDX(amx_ldst_op(0, Kp,        1));
+                AMX_LDX(amx_ldst_op(2, Kp + 64u,  1));
+                AMX_LDX(amx_ldst_op(4, Kp + 128u, 1));
+                AMX_LDX(amx_ldst_op(6, Kp + 192u, 1));
 
-            AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
-            AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
-            AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
-            AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
-            AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
-            AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
-            AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
-            AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
-
-            for (uint32_t d = 4u; d < 128u; d += 4u) {
-                const __fp16 *ap = Qp + (size_t)d * 32u;
-                const __fp16 *bp = Kp + (size_t)d * 64u;
-                AMX_LDY(amx_ldst_op(0, ap,        1));
-                AMX_LDX(amx_ldst_op(0, bp,        1));
-                AMX_LDX(amx_ldst_op(2, bp + 64u,  1));
-                AMX_LDY(amx_ldst_op(2, ap + 64u,  1));
-                AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
-                AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
-                AMX_LDX(amx_ldst_op(4, bp + 128u, 1));
+                AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
+                AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
                 AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
                 AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
-                AMX_LDX(amx_ldst_op(6, bp + 192u, 1));
                 AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
                 AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
                 AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
                 AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
-            }
-            for (uint32_t j = 0; j < 32u; ++j) {
-                AMX_STZ(amx_ldst_op(2u * j, S_f16 + j * 64u, 1));
+
+                for (uint32_t d = 4u; d < 128u; d += 4u) {
+                    const __fp16 *ap = Qp + (size_t)d * 32u;
+                    const __fp16 *bp = Kp + (size_t)d * 64u;
+                    AMX_LDY(amx_ldst_op(0, ap,        1));
+                    AMX_LDX(amx_ldst_op(0, bp,        1));
+                    AMX_LDX(amx_ldst_op(2, bp + 64u,  1));
+                    AMX_LDY(amx_ldst_op(2, ap + 64u,  1));
+                    AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                    AMX_LDX(amx_ldst_op(4, bp + 128u, 1));
+                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                    AMX_LDX(amx_ldst_op(6, bp + 192u, 1));
+                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                }
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    AMX_STZ(amx_ldst_op(2u * j, S_dst + j * 64u, 1));
+                }
             }
 
-            // 2. Vectorized NEON Online Softmax + Inf-guard + Prompt-Key Gain + O_f32 rescale + P -> Pp[64, 32] pack
+            // 2. Vectorized NEON Online Softmax over 128 (do_pair) or 64 keys!
             const float32x4_t v_sc = vdupq_n_f32(log2e);
             const float32x4_t v_lo = vdupq_n_f32(-60000.0f);
             const float32x4_t v_hi = vdupq_n_f32(60000.0f);
+            const uint32_t span_k = do_pair ? 128u : valid_k;
             const float pb_val = (job->prompt_bias_log2e != 0.0f && job->prompt_k0 < job->prompt_k1 &&
-                                  k0 + valid_k > job->prompt_k0 && k0 < job->prompt_k1)
+                                  k0 + span_k > job->prompt_k0 && k0 < job->prompt_k1)
                                  ? job->prompt_bias_log2e : 0.0f;
-            if (valid_k < 64u) memset(Pp + valid_k * 32u, 0, (64u - valid_k) * 32u * sizeof(__fp16));
+
+            if (do_pair) {
+                int any_contrib = 0;
+                for (uint32_t r = 0; r < valid_q; ++r) {
+                    const __fp16 *sr0 = S_f16   + r * 64u;
+                    const __fp16 *sr1 = S_f16_1 + r * 64u;
+                    __fp16       *pr0 = P_row   + r * 64u;
+                    __fp16       *pr1 = P_row_1 + r * 64u;
+                    float s_buf[128];
+                    float32x4_t vmax_v = vdupq_n_f32(-1e20f);
+                    const int row_pb = (pb_val != 0.0f && (q0 + r) < job->prompt_q_end);
+                    if (!row_pb) {
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float16x8_t h0 = vld1q_f16(sr0 + c);
+                            float32x4_t a0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h0)),  v_sc), v_lo), v_hi);
+                            float32x4_t a1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h0)), v_sc), v_lo), v_hi);
+                            vst1q_f32(s_buf + c,      a0);
+                            vst1q_f32(s_buf + c + 4u, a1);
+                            float16x8_t h1 = vld1q_f16(sr1 + c);
+                            float32x4_t b0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h1)),  v_sc), v_lo), v_hi);
+                            float32x4_t b1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h1)), v_sc), v_lo), v_hi);
+                            vst1q_f32(s_buf + 64u + c,      b0);
+                            vst1q_f32(s_buf + 64u + c + 4u, b1);
+                            vmax_v = vmaxq_f32(vmax_v, vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(b0, b1)));
+                        }
+                    } else {
+                        for (uint32_t c = 0; c < 128u; ++c) {
+                            float sv = (float)((c < 64u) ? sr0[c] : sr1[c - 64u]) * log2e;
+                            uint32_t ka = k0 + c;
+                            if (ka >= job->prompt_k0 && ka < job->prompt_k1) sv += pb_val;
+                            if (sv > 60000.0f) sv = 60000.0f;
+                            if (sv < -60000.0f) sv = -60000.0f;
+                            s_buf[c] = sv;
+                        }
+                        for (uint32_t c = 0; c < 128u; c += 4u)
+                            vmax_v = vmaxq_f32(vmax_v, vld1q_f32(s_buf + c));
+                    }
+                    float m_blk = vmaxvq_f32(vmax_v);
+                    float m_old = row_m[r];
+                    if (m_blk <= m_old - 24.0f) {
+                        memset(pr0, 0, 64u * sizeof(__fp16));
+                        memset(pr1, 0, 64u * sizeof(__fp16));
+                        continue;
+                    }
+                    any_contrib = 1;
+                    float m_new = (m_blk > m_old) ? m_blk : m_old;
+                    float alpha = (m_old > -1e15f) ? exp2f(m_old - m_new) : 0.0f;
+                    if (alpha != 1.0f && it > 0u) {
+                        float *orow = O_f32 + r * 128u;
+                        float32x4_t va = vdupq_n_f32(alpha);
+                        for (uint32_t d = 0; d < 128u; d += 16u) {
+                            vst1q_f32(orow + d +  0u, vmulq_f32(vld1q_f32(orow + d +  0u), va));
+                            vst1q_f32(orow + d +  4u, vmulq_f32(vld1q_f32(orow + d +  4u), va));
+                            vst1q_f32(orow + d +  8u, vmulq_f32(vld1q_f32(orow + d +  8u), va));
+                            vst1q_f32(orow + d + 12u, vmulq_f32(vld1q_f32(orow + d + 12u), va));
+                        }
+                    }
+                    float32x4_t vmn = vdupq_n_f32(m_new);
+                    float32x4_t vsum = vdupq_n_f32(0.0f);
+                    for (uint32_t c = 0; c < 64u; c += 8u) {
+                        float32x4_t p0 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c),             vmn));
+                        float32x4_t p1 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c + 4u),        vmn));
+                        float32x4_t p2 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + 64u + c),       vmn));
+                        float32x4_t p3 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + 64u + c + 4u),  vmn));
+                        vsum = vaddq_f32(vsum, vaddq_f32(vaddq_f32(p0, p1), vaddq_f32(p2, p3)));
+                        vst1q_f16(pr0 + c, vcombine_f16(vcvt_f16_f32(p0), vcvt_f16_f32(p1)));
+                        vst1q_f16(pr1 + c, vcombine_f16(vcvt_f16_f32(p2), vcvt_f16_f32(p3)));
+                    }
+                    row_l[r] = row_l[r] * alpha + vaddvq_f32(vsum);
+                    row_m[r] = m_new;
+                }
+                if (!any_contrib) { it += 2u; continue; }
+                if (valid_q < 32u) {
+                    memset(P_row   + valid_q * 64u, 0, (32u - valid_q) * 64u * sizeof(__fp16));
+                    memset(P_row_1 + valid_q * 64u, 0, (32u - valid_q) * 64u * sizeof(__fp16));
+                }
+                for (uint32_t rb = 0; rb < 32u; rb += 8u) {
+                    for (uint32_t cb = 0; cb < 64u; cb += 8u) {
+                        neon_transpose_8x8_f16(P_row   + rb * 64u + cb, 64u, Pp   + cb * 32u + rb, 32u);
+                        neon_transpose_8x8_f16(P_row_1 + rb * 64u + cb, 64u, Pp_1 + cb * 32u + rb, 32u);
+                    }
+                }
+                // Single K=128 AMX_FMA16 pass per dh=0,1 -> halves AMX_STZ & O_f32 NEON flushes!
+                for (uint32_t dh = 0; dh < 2u; ++dh) {
+                    const __fp16 *Vp0 = job->V_pack + ((size_t)kt  * 2u + dh) * 64u * 64u;
+                    const __fp16 *Vp1 = job->V_pack + ((size_t)kt1 * 2u + dh) * 64u * 64u;
+                    AMX_LDY(amx_ldst_op(0, Pp,        1));
+                    AMX_LDY(amx_ldst_op(2, Pp + 64u,  1));
+                    AMX_LDX(amx_ldst_op(0, Vp0,       1));
+                    AMX_LDX(amx_ldst_op(2, Vp0 + 64u, 1));
+                    AMX_LDX(amx_ldst_op(4, Vp0 + 128u,1));
+                    AMX_LDX(amx_ldst_op(6, Vp0 + 192u,1));
+                    AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
+                    AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
+                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    for (uint32_t k = 4u; k < 64u; k += 4u) {
+                        const __fp16 *ap = Pp  + (size_t)k * 32u;
+                        const __fp16 *vp = Vp0 + (size_t)k * 64u;
+                        AMX_LDY(amx_ldst_op(0, ap,       1));
+                        AMX_LDX(amx_ldst_op(0, vp,       1));
+                        AMX_LDX(amx_ldst_op(2, vp + 64u, 1));
+                        AMX_LDY(amx_ldst_op(2, ap + 64u, 1));
+                        AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(4, vp + 128u,1));
+                        AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(6, vp + 192u,1));
+                        AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    }
+                    // Continue directly into second 64-key tile (skip_z = 0 -> accumulates in Z!)
+                    for (uint32_t k = 0u; k < 64u; k += 4u) {
+                        const __fp16 *ap = Pp_1 + (size_t)k * 32u;
+                        const __fp16 *vp = Vp1  + (size_t)k * 64u;
+                        AMX_LDY(amx_ldst_op(0, ap,       1));
+                        AMX_LDX(amx_ldst_op(0, vp,       1));
+                        AMX_LDX(amx_ldst_op(2, vp + 64u, 1));
+                        AMX_LDY(amx_ldst_op(2, ap + 64u, 1));
+                        AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(4, vp + 128u,1));
+                        AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(6, vp + 192u,1));
+                        AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    }
+                    for (uint32_t j = 0; j < 32u; ++j)
+                        AMX_STZ(amx_ldst_op(2u * j, dO_f16 + j * 64u, 1));
+                    for (uint32_t r = 0; r < valid_q; ++r) {
+                        const __fp16 *src = dO_f16 + r * 64u;
+                        float        *dst = O_f32  + r * 128u + dh * 64u;
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float16x8_t h = vld1q_f16(src + c);
+                            vst1q_f32(dst + c,      vaddq_f32(vld1q_f32(dst + c),      vcvt_f32_f16(vget_low_f16(h))));
+                            vst1q_f32(dst + c + 4u, vaddq_f32(vld1q_f32(dst + c + 4u), vcvt_f32_f16(vget_high_f16(h))));
+                        }
+                    }
+                }
+                it += 2u;
+                continue;
+            }
+
+            int any_contrib = 0;
             for (uint32_t r = 0; r < valid_q; ++r) {
                 const __fp16 *sr = S_f16 + r * 64u;
+                __fp16       *pr = P_row + r * 64u;
                 float s_buf[64];
                 float32x4_t vmax_v = vdupq_n_f32(-1e20f);
                 const int row_pb = (pb_val != 0.0f && (q0 + r) < job->prompt_q_end);
@@ -982,6 +1284,11 @@ static void *amx_flash_head_thread(void *arg) {
                 }
                 float m_blk = vmaxvq_f32(vmax_v);
                 float m_old = row_m[r];
+                if (m_blk <= m_old - 24.0f) {
+                    memset(pr, 0, 64u * sizeof(__fp16));
+                    continue;
+                }
+                any_contrib = 1;
                 float m_new = (m_blk > m_old) ? m_blk : m_old;
                 float alpha = (m_old > -1e15f) ? exp2f(m_old - m_new) : 0.0f;
 
@@ -998,53 +1305,44 @@ static void *amx_flash_head_thread(void *arg) {
 
                 float32x4_t vmn = vdupq_n_f32(m_new);
                 float32x4_t vsum = vdupq_n_f32(0.0f);
-                float p_buf[64];
-                for (uint32_t c = 0; c < 64u; c += 4u) {
-                    float32x4_t sv = vld1q_f32(s_buf + c);
-                    float32x4_t pv = neon_exp2_f32(vsubq_f32(sv, vmn));
-                    vst1q_f32(p_buf + c, pv);
-                    vsum = vaddq_f32(vsum, pv);
-                }
-                if (valid_k < 64u) {
-                    // Zero exact masked tail probabilities and recompute sum cleanly
+                if (valid_k == 64u) {
+                    for (uint32_t c = 0; c < 64u; c += 8u) {
+                        float32x4_t p0 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c),      vmn));
+                        float32x4_t p1 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c + 4u), vmn));
+                        vsum = vaddq_f32(vsum, vaddq_f32(p0, p1));
+                        vst1q_f16(pr + c, vcombine_f16(vcvt_f16_f32(p0), vcvt_f16_f32(p1)));
+                    }
+                    row_l[r] = row_l[r] * alpha + vaddvq_f32(vsum);
+                } else {
                     float l_blk = 0.0f;
                     for (uint32_t c = 0; c < valid_k; ++c) {
-                        l_blk += p_buf[c];
-                        Pp[c * 32u + r] = (__fp16)p_buf[c];
+                        float pv = exp2f(fmaxf(s_buf[c] - m_new, -126.0f));
+                        l_blk += pv;
+                        pr[c] = (__fp16)pv;
                     }
+                    for (uint32_t c = valid_k; c < 64u; ++c) pr[c] = (__fp16)0.0f;
                     row_l[r] = row_l[r] * alpha + l_blk;
-                } else {
-                    row_l[r] = row_l[r] * alpha + vaddvq_f32(vsum);
-                    for (uint32_t c = 0; c < 64u; ++c) {
-                        Pp[c * 32u + r] = (__fp16)p_buf[c];
-                    }
                 }
                 row_m[r] = m_new;
             }
-            if (valid_q < 32u) {
-                for (uint32_t c = 0; c < valid_k; ++c)
-                    for (uint32_t r = valid_q; r < 32u; ++r)
-                        Pp[c * 32u + r] = (__fp16)0.0f;
+            if (!any_contrib) { it++; continue; }
+            if (valid_q < 32u) memset(P_row + valid_q * 64u, 0, (32u - valid_q) * 64u * sizeof(__fp16));
+
+            for (uint32_t rb = 0; rb < 32u; rb += 8u) {
+                for (uint32_t cb = 0; cb < 64u; cb += 8u) {
+                    neon_transpose_8x8_f16(P_row + rb * 64u + cb, 64u, Pp + cb * 32u + rb, 32u);
+                }
             }
 
-            // 3. O_f32[32 x 128] += P[32 x 64] @ V[64 x 128] via two 32x64 AMX_FMA16 passes!
-            const __fp16 *V_src;
-            if (valid_k == 64u) {
-                V_src = job->V_h + (size_t)k0 * 128u;
-            } else {
-                memcpy(V_pad, job->V_h + (size_t)k0 * 128u, (size_t)valid_k * 128u * sizeof(__fp16));
-                memset(V_pad + (size_t)valid_k * 128u, 0, (size_t)(64u - valid_k) * 128u * sizeof(__fp16));
-                V_src = V_pad;
-            }
-
+            // 3. O_f32[32 x 128] += P[32 x 64] @ V_pack[2, 64, 64]
             for (uint32_t dh = 0; dh < 2u; ++dh) {
-                const __fp16 *Vp0 = V_src + dh * 64u;
-                AMX_LDY(amx_ldst_op(0, Pp,             1));
-                AMX_LDY(amx_ldst_op(2, Pp + 64u,       1));
-                AMX_LDX(amx_ldst_op(0, Vp0 + 0u * 128u, 1));
-                AMX_LDX(amx_ldst_op(2, Vp0 + 1u * 128u, 1));
-                AMX_LDX(amx_ldst_op(4, Vp0 + 2u * 128u, 1));
-                AMX_LDX(amx_ldst_op(6, Vp0 + 3u * 128u, 1));
+                const __fp16 *Vp0 = job->V_pack + ((size_t)kt * 2u + dh) * 64u * 64u;
+                AMX_LDY(amx_ldst_op(0, Pp,        1));
+                AMX_LDY(amx_ldst_op(2, Pp + 64u,  1));
+                AMX_LDX(amx_ldst_op(0, Vp0,       1));
+                AMX_LDX(amx_ldst_op(2, Vp0 + 64u, 1));
+                AMX_LDX(amx_ldst_op(4, Vp0 + 128u,1));
+                AMX_LDX(amx_ldst_op(6, Vp0 + 192u,1));
 
                 AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
                 AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
@@ -1057,17 +1355,17 @@ static void *amx_flash_head_thread(void *arg) {
 
                 for (uint32_t k = 4u; k < 64u; k += 4u) {
                     const __fp16 *ap = Pp  + (size_t)k * 32u;
-                    const __fp16 *vp = Vp0 + (size_t)k * 128u;
-                    AMX_LDY(amx_ldst_op(0, ap,             1));
-                    AMX_LDX(amx_ldst_op(0, vp + 0u * 128u, 1));
-                    AMX_LDX(amx_ldst_op(2, vp + 1u * 128u, 1));
-                    AMX_LDY(amx_ldst_op(2, ap + 64u,       1));
+                    const __fp16 *vp = Vp0 + (size_t)k * 64u;
+                    AMX_LDY(amx_ldst_op(0, ap,       1));
+                    AMX_LDX(amx_ldst_op(0, vp,       1));
+                    AMX_LDX(amx_ldst_op(2, vp + 64u, 1));
+                    AMX_LDY(amx_ldst_op(2, ap + 64u, 1));
                     AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
                     AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
-                    AMX_LDX(amx_ldst_op(4, vp + 2u * 128u, 1));
+                    AMX_LDX(amx_ldst_op(4, vp + 128u,1));
                     AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
                     AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
-                    AMX_LDX(amx_ldst_op(6, vp + 3u * 128u, 1));
+                    AMX_LDX(amx_ldst_op(6, vp + 192u,1));
                     AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
                     AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
                     AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
@@ -1078,7 +1376,6 @@ static void *amx_flash_head_thread(void *arg) {
                     AMX_STZ(amx_ldst_op(2u * j, dO_f16 + j * 64u, 1));
                 }
 
-                // Vectorized NEON accumulate dO_f16[32, 64] -> O_f32[32, dh*64..dh*64+63]
                 for (uint32_t r = 0; r < valid_q; ++r) {
                     const __fp16 *src = dO_f16 + r * 64u;
                     float        *dst = O_f32  + r * 128u + dh * 64u;
@@ -1091,6 +1388,7 @@ static void *amx_flash_head_thread(void *arg) {
                     }
                 }
             }
+            it++;
         }
 
         // SVG-EAR (ECCV 2026) Parameter-Free Linear Centroid Compensation for unselected video cubes!
@@ -1280,7 +1578,9 @@ static void *amx_flash_head_thread(void *arg) {
 
 typedef struct {
     const __fp16 *K_h;
+    const __fp16 *V_h;
     __fp16       *K_pack;
+    __fp16       *V_pack;
     uint32_t      seq_len;
     uint32_t      kt_begin, kt_end;
 } AmxKPackJob;
@@ -1292,16 +1592,51 @@ static void *amx_kpack_thread(void *arg) {
     for (uint32_t kt = j->kt_begin; kt < j->kt_end; ++kt) {
         const uint32_t k0 = kt * 64u;
         const uint32_t vk = (k0 + 64u <= S) ? 64u : (S - k0);
-        __fp16 *dst = j->K_pack + (size_t)kt * 128u * 64u;
-        if (vk < 64u) memset(dst, 0, 128u * 64u * sizeof(__fp16));
-        for (uint32_t c = 0; c < vk; ++c) {
-            const __fp16 *src = j->K_h + (size_t)(k0 + c) * 128u;
-            for (uint32_t d = 0; d < 128u; ++d) {
-                dst[d * 64u + c] = src[d];
+        __fp16 *kdst = j->K_pack + (size_t)kt * 128u * 64u;
+        __fp16 *vdst0 = j->V_pack + ((size_t)kt * 2u + 0u) * 64u * 64u;
+        __fp16 *vdst1 = j->V_pack + ((size_t)kt * 2u + 1u) * 64u * 64u;
+
+        if (vk == 64u) {
+            // Fast NEON 8x8 transpose for K_h[64, 128] -> K_pack[128, 64]
+            const __fp16 *ksrc = j->K_h + (size_t)k0 * 128u;
+            for (uint32_t cb = 0; cb < 64u; cb += 8u) {
+                for (uint32_t db = 0; db < 128u; db += 8u) {
+                    neon_transpose_8x8_f16(ksrc + cb * 128u + db, 128u, kdst + db * 64u + cb, 64u);
+                }
+            }
+            // Sequential 128B panel split for V_h[64, 128] -> V_pack[2, 64, 64]
+            const __fp16 *vsrc = j->V_h + (size_t)k0 * 128u;
+            for (uint32_t c = 0; c < 64u; ++c) {
+                memcpy(vdst0 + c * 64u, vsrc + c * 128u,        64u * sizeof(__fp16));
+                memcpy(vdst1 + c * 64u, vsrc + c * 128u + 64u,  64u * sizeof(__fp16));
+            }
+        } else {
+            memset(kdst,  0, 128u * 64u * sizeof(__fp16));
+            memset(vdst0, 0,  64u * 64u * sizeof(__fp16));
+            memset(vdst1, 0,  64u * 64u * sizeof(__fp16));
+            for (uint32_t c = 0; c < vk; ++c) {
+                const __fp16 *ks = j->K_h + (size_t)(k0 + c) * 128u;
+                const __fp16 *vs = j->V_h + (size_t)(k0 + c) * 128u;
+                for (uint32_t d = 0; d < 128u; ++d) kdst[d * 64u + c] = ks[d];
+                memcpy(vdst0 + c * 64u, vs,        64u * sizeof(__fp16));
+                memcpy(vdst1 + c * 64u, vs + 64u,  64u * sizeof(__fp16));
             }
         }
     }
     return NULL;
+}
+
+static __fp16 *g_amx_vpack_buf = NULL;
+static size_t  g_amx_vpack_cap = 0;
+
+static __fp16 *amx_ensure_vpack(uint32_t ktiles) {
+    size_t need = (size_t)ktiles * 128u * 64u * sizeof(__fp16);
+    if (need > g_amx_vpack_cap) {
+        free(g_amx_vpack_buf);
+        g_amx_vpack_buf = (__fp16 *)h3_alloc_aligned(128, need);
+        g_amx_vpack_cap = need;
+    }
+    return g_amx_vpack_buf;
 }
 
 void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
@@ -1320,6 +1655,7 @@ void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 
 
     const uint32_t qtiles = (seq_len + 31u) / 32u;
     const uint32_t ktiles = (seq_len + 63u) / 64u;
+    __fp16 *V_pack_scratch = amx_ensure_vpack(ktiles);
 
     int nt_q = (num_threads > (int)qtiles) ? (int)qtiles : num_threads;
     int nt_k = (num_threads > (int)ktiles) ? (int)ktiles : num_threads;
@@ -1329,11 +1665,10 @@ void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 
     const uint32_t pqe = pg ? pg->prompt_q_end : 0u;
     const float    pbl = pg ? pg->prompt_bias_log2e : 0.0f;
 
-    pthread_t threads[8];
     AmxKPackJob     kjobs[8];
     AmxFlashHeadJob qjobs[8];
 
-    // Process 1 head at a time across all 8 P-core threads -> K_pack + V_hm stay 100% L2-resident!
+    // Process 1 head at a time across all 8 P-core threads -> K_pack + V_pack (~4.8 MB) stay 100% L2-resident!
     for (uint32_t h = h_begin; h < h_end; ++h) {
         const __fp16 *Q_h = Q_hm + (size_t)h * seq_len * 128u;
         const __fp16 *K_h = K_hm + (size_t)h * seq_len * 128u;
@@ -1341,29 +1676,25 @@ void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 
         const __fp16 *Ks_h = K_sum ? (K_sum + (size_t)h * pad_cubes * 128u) : NULL;
         const __fp16 *Vs_h = V_sum ? (V_sum + (size_t)h * pad_cubes * 128u) : NULL;
 
-        // 1. Pack K_h -> K_pack_scratch across 8 threads (< 0.05 ms!)
+        // 1. Pack K_h -> K_pack & V_h -> V_pack across 8 persistent pool threads (< 0.1 ms!)
         uint32_t kb = 0;
         for (int t = 0; t < nt_k; ++t) {
             uint32_t cnt = ktiles / (uint32_t)nt_k + ((uint32_t)t < (ktiles % (uint32_t)nt_k) ? 1u : 0u);
-            kjobs[t] = (AmxKPackJob){ K_h, K_pack_scratch, seq_len, kb, kb + cnt };
+            kjobs[t] = (AmxKPackJob){ K_h, V_h, K_pack_scratch, V_pack_scratch, seq_len, kb, kb + cnt };
             kb += cnt;
         }
-        for (int t = 1; t < nt_k; ++t) pthread_create(&threads[t], NULL, amx_kpack_thread, &kjobs[t]);
-        amx_kpack_thread(&kjobs[0]);
-        for (int t = 1; t < nt_k; ++t) pthread_join(threads[t], NULL);
+        amx_pool_run(amx_kpack_thread, kjobs, sizeof(AmxKPackJob), nt_k);
 
         // 2. Execute exact dense or SVG-EAR sparse+compensated FlashAttention-2 for head h across all 8 threads!
         uint32_t qb = 0;
         for (int t = 0; t < nt_q; ++t) {
             uint32_t cnt = qtiles / (uint32_t)nt_q + ((uint32_t)t < (qtiles % (uint32_t)nt_q) ? 1u : 0u);
-            qjobs[t] = (AmxFlashHeadJob){ Q_h, K_pack_scratch, V_h, topk_idx, Ks_h, Vs_h, O_out, seq_len, num_heads, h,
+            qjobs[t] = (AmxFlashHeadJob){ Q_h, K_pack_scratch, V_pack_scratch, topk_idx, Ks_h, Vs_h, O_out, seq_len, num_heads, h,
                                           pad_cubes, topk_cubes, pin_start_tok, qb, qb + cnt, inv_sqrt_d, out_scale,
                                           pk0, pk1, pqe, pbl };
             qb += cnt;
         }
-        for (int t = 1; t < nt_q; ++t) pthread_create(&threads[t], NULL, amx_flash_head_thread, &qjobs[t]);
-        amx_flash_head_thread(&qjobs[0]);
-        for (int t = 1; t < nt_q; ++t) pthread_join(threads[t], NULL);
+        amx_pool_run(amx_flash_head_thread, qjobs, sizeof(AmxFlashHeadJob), nt_q);
     }
 }
 
@@ -1403,4 +1734,464 @@ void h3_amx_flash_attn_dense(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp1
     h3_amx_flash_attn_sparse(Q_hm, K_hm, V_hm, NULL, O_out, K_pack_scratch,
                              seq_len, num_heads, 0u, 0u, 0u, h_begin, h_end,
                              inv_sqrt_d, out_scale, num_threads);
+}
+
+// ============================================================================
+// Worker 5: Bare-Metal 8-Thread Dual-AMX Exact Dense FlashAttention-2 (D = 64)
+//   Built for MiniMax-H3 36-Layer ViT VisualVAE (32 heads x 64, batched tiles!).
+//   Each thread runs independent (tile, head) slices with L2-hot K_pack (~230 KB)!
+// ============================================================================
+typedef struct {
+    const __fp16 *Q_hm;
+    const __fp16 *K_hm;
+    const __fp16 *V_hm;
+    __fp16       *O_out;
+    uint32_t      seq_len;
+    uint32_t      num_heads;
+    uint32_t      task_begin;
+    uint32_t      task_end;
+    float         inv_sqrt_d;
+    int           thread_idx;
+} AmxFlashD64Job;
+
+static __fp16 *g_d64_kv_buf[8] = { NULL };
+static size_t  g_d64_kv_cap[8] = { 0 };
+
+static void *amx_flash_d64_thread(void *arg) {
+    AmxFlashD64Job *job = (AmxFlashD64Job *)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    const uint32_t S      = job->seq_len;
+    const uint32_t H      = job->num_heads;
+    const uint32_t ktiles = (S + 63u) / 64u;
+    const uint32_t qtiles = (S + 31u) / 32u;
+    const uint32_t oStride = H * 64u;
+    const float    inv_sd = job->inv_sqrt_d;
+    const float    log2e  = 1.4426950408889634f;
+
+    const int tidx = job->thread_idx & 7;
+    const size_t half_elems = (size_t)ktiles * 64u * 64u;
+    const size_t need_bytes = 2u * half_elems * sizeof(__fp16);
+    if (need_bytes > g_d64_kv_cap[tidx]) {
+        free(g_d64_kv_buf[tidx]);
+        g_d64_kv_buf[tidx] = (__fp16 *)h3_alloc_aligned(128, need_bytes);
+        g_d64_kv_cap[tidx] = need_bytes;
+    }
+    __fp16 *K_pack    = g_d64_kv_buf[tidx];
+    __fp16 *V_pad_all = K_pack + half_elems;
+
+    __attribute__((aligned(128))) __fp16 Q_sc[32 * 64];
+    __attribute__((aligned(128))) __fp16 Qp[64 * 32];
+    __attribute__((aligned(128))) __fp16 S_f16[32 * 64];
+    __attribute__((aligned(128))) __fp16 P_row[32 * 64];
+    __attribute__((aligned(128))) __fp16 Pp[64 * 32];
+    __attribute__((aligned(128))) __fp16 dO_f16[32 * 64];
+    __attribute__((aligned(128))) float  O_f32[32 * 64];
+    __attribute__((aligned(64)))  float  row_m[32];
+    __attribute__((aligned(64)))  float  row_l[32];
+
+    const float32x4_t v_isd = vdupq_n_f32(inv_sd);
+    const float32x4_t v_sc  = vdupq_n_f32(log2e);
+    const float32x4_t v_lo  = vdupq_n_f32(-60000.0f);
+    const float32x4_t v_hi  = vdupq_n_f32(60000.0f);
+
+    AMX_SET();
+
+    for (uint32_t task = job->task_begin; task < job->task_end; ++task) {
+        const uint32_t b_idx = task / H;
+        const uint32_t h_idx = task % H;
+        const __fp16 *Q_h = job->Q_hm + (size_t)task * S * 64u;
+        const __fp16 *K_h = job->K_hm + (size_t)task * S * 64u;
+        const __fp16 *V_h = job->V_hm + (size_t)task * S * 64u;
+        __fp16 *O_base    = job->O_out + (size_t)b_idx * S * oStride + (size_t)h_idx * 64u;
+
+        // Pack K_h -> K_pack[ktiles, 64, 64] & copy V_h -> zero-padded V_pad_all[ktiles, 64, 64]
+        for (uint32_t kt = 0; kt < ktiles; ++kt) {
+            const uint32_t k0 = kt * 64u;
+            const uint32_t vk = (k0 + 64u <= S) ? 64u : (S - k0);
+            __fp16 *kdst = K_pack + (size_t)kt * 64u * 64u;
+            __fp16 *vdst = V_pad_all + (size_t)kt * 64u * 64u;
+            if (vk == 64u) {
+                const __fp16 *ksrc = K_h + (size_t)k0 * 64u;
+                for (uint32_t cb = 0; cb < 64u; cb += 8u)
+                    for (uint32_t db = 0; db < 64u; db += 8u)
+                        neon_transpose_8x8_f16(ksrc + cb * 64u + db, 64u, kdst + db * 64u + cb, 64u);
+                memcpy(vdst, V_h + (size_t)k0 * 64u, 64u * 64u * sizeof(__fp16));
+            } else {
+                memset(kdst, 0, 64u * 64u * sizeof(__fp16));
+                memset(vdst, 0, 64u * 64u * sizeof(__fp16));
+                for (uint32_t c = 0; c < vk; ++c) {
+                    const __fp16 *ks = K_h + (size_t)(k0 + c) * 64u;
+                    for (uint32_t d = 0; d < 64u; ++d) kdst[d * 64u + c] = ks[d];
+                }
+                memcpy(vdst, V_h + (size_t)k0 * 64u, (size_t)vk * 64u * sizeof(__fp16));
+            }
+        }
+
+        for (uint32_t qt = 0; qt < qtiles; ++qt) {
+            const uint32_t q0 = qt * 32u;
+            const uint32_t valid_q = (q0 + 32u <= S) ? 32u : (S - q0);
+
+            for (uint32_t r = 0; r < valid_q; ++r) {
+                const __fp16 *qr = Q_h + (size_t)(q0 + r) * 64u;
+                __fp16       *qd = Q_sc + r * 64u;
+                for (uint32_t d = 0; d < 64u; d += 8u) {
+                    float16x8_t h = vld1q_f16(qr + d);
+                    float16x4_t lo = vcvt_f16_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h)),  v_isd));
+                    float16x4_t hi = vcvt_f16_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h)), v_isd));
+                    vst1q_f16(qd + d, vcombine_f16(lo, hi));
+                }
+            }
+            if (valid_q < 32u) memset(Q_sc + valid_q * 64u, 0, (32u - valid_q) * 64u * sizeof(__fp16));
+            for (uint32_t rb = 0; rb < 32u; rb += 8u)
+                for (uint32_t db = 0; db < 64u; db += 8u)
+                    neon_transpose_8x8_f16(Q_sc + rb * 64u + db, 64u, Qp + db * 32u + rb, 32u);
+
+            memset(O_f32, 0, sizeof(O_f32));
+            for (uint32_t r = 0; r < 32u; ++r) { row_m[r] = -1e20f; row_l[r] = 0.0f; }
+
+            __attribute__((aligned(128))) __fp16 S_f16_1[32 * 64];
+            __attribute__((aligned(128))) __fp16 P_row_1[32 * 64];
+            __attribute__((aligned(128))) __fp16 Pp_1[64 * 32];
+
+            for (uint32_t kt = 0; kt < ktiles; ) {
+                const uint32_t k0 = kt * 64u;
+                const uint32_t valid_k = (k0 + 64u <= S) ? 64u : (S - k0);
+                const int do_pair = (kt + 1u < ktiles && k0 + 128u <= S);
+                const uint32_t pair_n = do_pair ? 2u : 1u;
+
+                for (uint32_t pi = 0; pi < pair_n; ++pi) {
+                    const __fp16 *Kp = K_pack + (size_t)(kt + pi) * 64u * 64u;
+                    __fp16 *S_dst = (pi == 0u) ? S_f16 : S_f16_1;
+                    AMX_LDY(amx_ldst_op(0, Qp,        1));
+                    AMX_LDY(amx_ldst_op(2, Qp + 64u,  1));
+                    AMX_LDX(amx_ldst_op(0, Kp,        1));
+                    AMX_LDX(amx_ldst_op(2, Kp + 64u,  1));
+                    AMX_LDX(amx_ldst_op(4, Kp + 128u, 1));
+                    AMX_LDX(amx_ldst_op(6, Kp + 192u, 1));
+                    AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
+                    AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
+                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    for (uint32_t d = 4u; d < 64u; d += 4u) {
+                        const __fp16 *ap = Qp + (size_t)d * 32u;
+                        const __fp16 *bp = Kp + (size_t)d * 64u;
+                        AMX_LDY(amx_ldst_op(0, ap,        1));
+                        AMX_LDX(amx_ldst_op(0, bp,        1));
+                        AMX_LDX(amx_ldst_op(2, bp + 64u,  1));
+                        AMX_LDY(amx_ldst_op(2, ap + 64u,  1));
+                        AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(4, bp + 128u, 1));
+                        AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(6, bp + 192u, 1));
+                        AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    }
+                    for (uint32_t j = 0; j < 32u; ++j)
+                        AMX_STZ(amx_ldst_op(2u * j, S_dst + j * 64u, 1));
+                }
+
+                if (do_pair) {
+                    int any_contrib = 0;
+                    for (uint32_t r = 0; r < valid_q; ++r) {
+                        const __fp16 *sr0 = S_f16   + r * 64u;
+                        const __fp16 *sr1 = S_f16_1 + r * 64u;
+                        __fp16       *pr0 = P_row   + r * 64u;
+                        __fp16       *pr1 = P_row_1 + r * 64u;
+                        float s_buf[128];
+                        float32x4_t vmax_v = vdupq_n_f32(-1e20f);
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float16x8_t h0 = vld1q_f16(sr0 + c);
+                            float32x4_t a0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h0)),  v_sc), v_lo), v_hi);
+                            float32x4_t a1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h0)), v_sc), v_lo), v_hi);
+                            vst1q_f32(s_buf + c,      a0);
+                            vst1q_f32(s_buf + c + 4u, a1);
+                            float16x8_t h1 = vld1q_f16(sr1 + c);
+                            float32x4_t b0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h1)),  v_sc), v_lo), v_hi);
+                            float32x4_t b1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h1)), v_sc), v_lo), v_hi);
+                            vst1q_f32(s_buf + 64u + c,      b0);
+                            vst1q_f32(s_buf + 64u + c + 4u, b1);
+                            vmax_v = vmaxq_f32(vmax_v, vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(b0, b1)));
+                        }
+                        float m_blk = vmaxvq_f32(vmax_v);
+                        float m_old = row_m[r];
+                        if (m_blk <= m_old - 24.0f) {
+                            memset(pr0, 0, 64u * sizeof(__fp16));
+                            memset(pr1, 0, 64u * sizeof(__fp16));
+                            continue;
+                        }
+                        any_contrib = 1;
+                        float m_new = (m_blk > m_old) ? m_blk : m_old;
+                        float alpha = (m_old > -1e15f) ? exp2f(m_old - m_new) : 0.0f;
+                        if (alpha != 1.0f && kt > 0u) {
+                            float *orow = O_f32 + r * 64u;
+                            float32x4_t va = vdupq_n_f32(alpha);
+                            for (uint32_t d = 0; d < 64u; d += 16u) {
+                                vst1q_f32(orow + d +  0u, vmulq_f32(vld1q_f32(orow + d +  0u), va));
+                                vst1q_f32(orow + d +  4u, vmulq_f32(vld1q_f32(orow + d +  4u), va));
+                                vst1q_f32(orow + d +  8u, vmulq_f32(vld1q_f32(orow + d +  8u), va));
+                                vst1q_f32(orow + d + 12u, vmulq_f32(vld1q_f32(orow + d + 12u), va));
+                            }
+                        }
+                        float32x4_t vmn = vdupq_n_f32(m_new);
+                        float32x4_t vsum = vdupq_n_f32(0.0f);
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float32x4_t p0 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c),            vmn));
+                            float32x4_t p1 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c + 4u),       vmn));
+                            float32x4_t p2 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + 64u + c),      vmn));
+                            float32x4_t p3 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + 64u + c + 4u), vmn));
+                            vsum = vaddq_f32(vsum, vaddq_f32(vaddq_f32(p0, p1), vaddq_f32(p2, p3)));
+                            vst1q_f16(pr0 + c, vcombine_f16(vcvt_f16_f32(p0), vcvt_f16_f32(p1)));
+                            vst1q_f16(pr1 + c, vcombine_f16(vcvt_f16_f32(p2), vcvt_f16_f32(p3)));
+                        }
+                        row_l[r] = row_l[r] * alpha + vaddvq_f32(vsum);
+                        row_m[r] = m_new;
+                    }
+                    if (!any_contrib) { kt += 2u; continue; }
+                    if (valid_q < 32u) {
+                        memset(P_row   + valid_q * 64u, 0, (32u - valid_q) * 64u * sizeof(__fp16));
+                        memset(P_row_1 + valid_q * 64u, 0, (32u - valid_q) * 64u * sizeof(__fp16));
+                    }
+                    for (uint32_t rb = 0; rb < 32u; rb += 8u)
+                        for (uint32_t cb = 0; cb < 64u; cb += 8u) {
+                            neon_transpose_8x8_f16(P_row   + rb * 64u + cb, 64u, Pp   + cb * 32u + rb, 32u);
+                            neon_transpose_8x8_f16(P_row_1 + rb * 64u + cb, 64u, Pp_1 + cb * 32u + rb, 32u);
+                        }
+                    const __fp16 *Vp0 = V_pad_all + (size_t)(kt + 0u) * 64u * 64u;
+                    const __fp16 *Vp1 = V_pad_all + (size_t)(kt + 1u) * 64u * 64u;
+                    AMX_LDY(amx_ldst_op(0, Pp,        1));
+                    AMX_LDY(amx_ldst_op(2, Pp + 64u,  1));
+                    AMX_LDX(amx_ldst_op(0, Vp0,       1));
+                    AMX_LDX(amx_ldst_op(2, Vp0 + 64u, 1));
+                    AMX_LDX(amx_ldst_op(4, Vp0 + 128u,1));
+                    AMX_LDX(amx_ldst_op(6, Vp0 + 192u,1));
+                    AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
+                    AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
+                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    for (uint32_t k = 4u; k < 64u; k += 4u) {
+                        const __fp16 *ap = Pp  + (size_t)k * 32u;
+                        const __fp16 *vp = Vp0 + (size_t)k * 64u;
+                        AMX_LDY(amx_ldst_op(0, ap,       1));
+                        AMX_LDX(amx_ldst_op(0, vp,       1));
+                        AMX_LDX(amx_ldst_op(2, vp + 64u, 1));
+                        AMX_LDY(amx_ldst_op(2, ap + 64u, 1));
+                        AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(4, vp + 128u,1));
+                        AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(6, vp + 192u,1));
+                        AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    }
+                    for (uint32_t k = 0u; k < 64u; k += 4u) {
+                        const __fp16 *ap = Pp_1 + (size_t)k * 32u;
+                        const __fp16 *vp = Vp1  + (size_t)k * 64u;
+                        AMX_LDY(amx_ldst_op(0, ap,       1));
+                        AMX_LDX(amx_ldst_op(0, vp,       1));
+                        AMX_LDX(amx_ldst_op(2, vp + 64u, 1));
+                        AMX_LDY(amx_ldst_op(2, ap + 64u, 1));
+                        AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(4, vp + 128u,1));
+                        AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                        AMX_LDX(amx_ldst_op(6, vp + 192u,1));
+                        AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                        AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                        AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                    }
+                    for (uint32_t j = 0; j < 32u; ++j)
+                        AMX_STZ(amx_ldst_op(2u * j, dO_f16 + j * 64u, 1));
+                    for (uint32_t r = 0; r < valid_q; ++r) {
+                        const __fp16 *src = dO_f16 + r * 64u;
+                        float        *dst = O_f32  + r * 64u;
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float16x8_t h = vld1q_f16(src + c);
+                            vst1q_f32(dst + c,      vaddq_f32(vld1q_f32(dst + c),      vcvt_f32_f16(vget_low_f16(h))));
+                            vst1q_f32(dst + c + 4u, vaddq_f32(vld1q_f32(dst + c + 4u), vcvt_f32_f16(vget_high_f16(h))));
+                        }
+                    }
+                    kt += 2u;
+                    continue;
+                }
+
+                const __fp16 *Vp = V_pad_all + (size_t)kt * 64u * 64u;
+                // 2. NEON online softmax -> P_row[32, 64]
+                int any_contrib = 0;
+                for (uint32_t r = 0; r < valid_q; ++r) {
+                    const __fp16 *sr = S_f16 + r * 64u;
+                    __fp16       *pr = P_row + r * 64u;
+                    float s_buf[64];
+                    float32x4_t vmax_v = vdupq_n_f32(-1e20f);
+                    if (valid_k == 64u) {
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float16x8_t h = vld1q_f16(sr + c);
+                            float32x4_t s0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(h)),  v_sc), v_lo), v_hi);
+                            float32x4_t s1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(h)), v_sc), v_lo), v_hi);
+                            vst1q_f32(s_buf + c,      s0);
+                            vst1q_f32(s_buf + c + 4u, s1);
+                            vmax_v = vmaxq_f32(vmax_v, vmaxq_f32(s0, s1));
+                        }
+                    } else {
+                        for (uint32_t c = 0; c < valid_k; ++c) {
+                            float sv = (float)sr[c] * log2e;
+                            if (sv > 60000.0f) sv = 60000.0f;
+                            if (sv < -60000.0f) sv = -60000.0f;
+                            s_buf[c] = sv;
+                        }
+                        for (uint32_t c = valid_k; c < 64u; ++c) s_buf[c] = -1e20f;
+                        for (uint32_t c = 0; c < 64u; c += 4u) vmax_v = vmaxq_f32(vmax_v, vld1q_f32(s_buf + c));
+                    }
+                    float m_blk = vmaxvq_f32(vmax_v);
+                    float m_old = row_m[r];
+                    if (m_blk <= m_old - 24.0f) {
+                        memset(pr, 0, 64u * sizeof(__fp16));
+                        continue;
+                    }
+                    any_contrib = 1;
+                    float m_new = (m_blk > m_old) ? m_blk : m_old;
+                    float alpha = (m_old > -1e15f) ? exp2f(m_old - m_new) : 0.0f;
+                    if (alpha != 1.0f && kt > 0u) {
+                        float *orow = O_f32 + r * 64u;
+                        float32x4_t va = vdupq_n_f32(alpha);
+                        for (uint32_t d = 0; d < 64u; d += 16u) {
+                            vst1q_f32(orow + d +  0u, vmulq_f32(vld1q_f32(orow + d +  0u), va));
+                            vst1q_f32(orow + d +  4u, vmulq_f32(vld1q_f32(orow + d +  4u), va));
+                            vst1q_f32(orow + d +  8u, vmulq_f32(vld1q_f32(orow + d +  8u), va));
+                            vst1q_f32(orow + d + 12u, vmulq_f32(vld1q_f32(orow + d + 12u), va));
+                        }
+                    }
+                    float32x4_t vmn = vdupq_n_f32(m_new);
+                    float32x4_t vsum = vdupq_n_f32(0.0f);
+                    if (valid_k == 64u) {
+                        for (uint32_t c = 0; c < 64u; c += 8u) {
+                            float32x4_t p0 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c),      vmn));
+                            float32x4_t p1 = neon_exp2_f32(vsubq_f32(vld1q_f32(s_buf + c + 4u), vmn));
+                            vsum = vaddq_f32(vsum, vaddq_f32(p0, p1));
+                            vst1q_f16(pr + c, vcombine_f16(vcvt_f16_f32(p0), vcvt_f16_f32(p1)));
+                        }
+                        row_l[r] = row_l[r] * alpha + vaddvq_f32(vsum);
+                    } else {
+                        float l_blk = 0.0f;
+                        for (uint32_t c = 0; c < valid_k; ++c) {
+                            float pv = exp2f(fmaxf(s_buf[c] - m_new, -126.0f));
+                            l_blk += pv;
+                            pr[c] = (__fp16)pv;
+                        }
+                        for (uint32_t c = valid_k; c < 64u; ++c) pr[c] = (__fp16)0.0f;
+                        row_l[r] = row_l[r] * alpha + l_blk;
+                    }
+                    row_m[r] = m_new;
+                }
+                if (!any_contrib) { kt++; continue; }
+                if (valid_q < 32u) memset(P_row + valid_q * 64u, 0, (32u - valid_q) * 64u * sizeof(__fp16));
+
+                for (uint32_t rb = 0; rb < 32u; rb += 8u)
+                    for (uint32_t cb = 0; cb < 64u; cb += 8u)
+                        neon_transpose_8x8_f16(P_row + rb * 64u + cb, 64u, Pp + cb * 32u + rb, 32u);
+
+                // 3. Single 32x64 AMX_FMA16 pass: O_f32[32, 64] += Pp[32, 64] @ Vp[64, 64]!
+                AMX_LDY(amx_ldst_op(0, Pp,        1));
+                AMX_LDY(amx_ldst_op(2, Pp + 64u,  1));
+                AMX_LDX(amx_ldst_op(0, Vp,        1));
+                AMX_LDX(amx_ldst_op(2, Vp + 64u,  1));
+                AMX_LDX(amx_ldst_op(4, Vp + 128u, 1));
+                AMX_LDX(amx_ldst_op(6, Vp + 192u, 1));
+                AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
+                AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
+                AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                for (uint32_t k = 4u; k < 64u; k += 4u) {
+                    const __fp16 *ap = Pp + (size_t)k * 32u;
+                    const __fp16 *vp = Vp + (size_t)k * 64u;
+                    AMX_LDY(amx_ldst_op(0, ap,        1));
+                    AMX_LDX(amx_ldst_op(0, vp,        1));
+                    AMX_LDX(amx_ldst_op(2, vp + 64u,  1));
+                    AMX_LDY(amx_ldst_op(2, ap + 64u,  1));
+                    AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
+                    AMX_LDX(amx_ldst_op(4, vp + 128u, 1));
+                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
+                    AMX_LDX(amx_ldst_op(6, vp + 192u, 1));
+                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
+                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
+                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
+                }
+                for (uint32_t j = 0; j < 32u; ++j)
+                    AMX_STZ(amx_ldst_op(2u * j, dO_f16 + j * 64u, 1));
+
+                for (uint32_t r = 0; r < valid_q; ++r) {
+                    const __fp16 *src = dO_f16 + r * 64u;
+                    float        *dst = O_f32  + r * 64u;
+                    for (uint32_t c = 0; c < 64u; c += 8u) {
+                        float16x8_t h = vld1q_f16(src + c);
+                        vst1q_f32(dst + c,      vaddq_f32(vld1q_f32(dst + c),      vcvt_f32_f16(vget_low_f16(h))));
+                        vst1q_f32(dst + c + 4u, vaddq_f32(vld1q_f32(dst + c + 4u), vcvt_f32_f16(vget_high_f16(h))));
+                    }
+                }
+                kt++;
+            }
+
+            // Normalize & store O[q0..q0+valid_q-1, h_idx*64..+63]
+            for (uint32_t r = 0; r < valid_q; ++r) {
+                float inv_l = 1.0f / fmaxf(row_l[r], 1e-30f);
+                float32x4_t vin = vdupq_n_f32(inv_l);
+                const float *src = O_f32 + r * 64u;
+                __fp16      *dst = O_base + (size_t)(q0 + r) * oStride;
+                for (uint32_t d = 0; d < 64u; d += 8u) {
+                    float16x4_t lo = vcvt_f16_f32(vmulq_f32(vld1q_f32(src + d),      vin));
+                    float16x4_t hi = vcvt_f16_f32(vmulq_f32(vld1q_f32(src + d + 4u), vin));
+                    vst1q_f16(dst + d, vcombine_f16(lo, hi));
+                }
+            }
+        }
+    }
+
+    AMX_CLR();
+    return NULL;
+}
+
+void h3_amx_flash_attn_d64(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                           __fp16 *O_out,
+                           uint32_t seq_len, uint32_t num_heads,
+                           uint32_t task_begin, uint32_t task_end,
+                           float inv_sqrt_d, int num_threads)
+{
+    if (task_begin >= task_end || seq_len == 0u) return;
+    if (num_threads < 1) num_threads = 1;
+    if (num_threads > 8) num_threads = 8;
+    const uint32_t total = task_end - task_begin;
+    if ((uint32_t)num_threads > total) num_threads = (int)total;
+
+    AmxFlashD64Job jobs[8];
+    uint32_t cur = task_begin;
+    for (int t = 0; t < num_threads; ++t) {
+        uint32_t cnt = total / (uint32_t)num_threads + ((uint32_t)t < (total % (uint32_t)num_threads) ? 1u : 0u);
+        jobs[t] = (AmxFlashD64Job){ Q_hm, K_hm, V_hm, O_out, seq_len, num_heads, cur, cur + cnt, inv_sqrt_d, t };
+        cur += cnt;
+    }
+    amx_pool_run(amx_flash_d64_thread, jobs, sizeof(AmxFlashD64Job), num_threads);
 }

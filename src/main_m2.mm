@@ -469,6 +469,10 @@ int main(int argc, const char **argv) {
             memcpy(hDual, bufH.contents, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
 
             memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
+            // Run 2 blocks so lazy ANE attn compiles on blk 1 and 3-way balancer stabilizes on blk 2!
+            [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
+                     ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:YES];
+            memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
             H3BlockProfile pDense9k = [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
                                                ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:YES];
 
@@ -507,9 +511,10 @@ int main(int argc, const char **argv) {
             printf("    QKV=%.1f | Attn=%.1f | Out=%.1f | SwiGLU=%.1f ms\n",
                    pDual9k.ms_qkv, pDual9k.ms_attn, pDual9k.ms_out_proj, pDual9k.ms_ffn_swiglu);
 
-            printf("  TRI-SILICON   Exact Dense (GPU+AMX): TOTAL = %.1f ms (50L = %.1f s -> %.1f tok/s) | Attn=%.1f ms (G=%.1f/A=%.1f h=%u/%u)\n",
+            printf("  TRI-SILICON   Exact Dense (G+A+N)  : TOTAL = %.1f ms (50L = %.1f s -> %.1f tok/s) | Attn=%.1f ms (G=%.1f/A=%.1f/N=%.1f h=%u/%u/%u)\n",
                    pDense9k.ms_total, (pDense9k.ms_total * 50.0) / 1000.0, 9472.0 / ((pDense9k.ms_total * 50.0) / 1000.0),
-                   pDense9k.ms_attn, pDense9k.ms_attn_gpu, pDense9k.ms_attn_amx, pDense9k.attn_gpu_heads, H3_NUM_HEADS - pDense9k.attn_gpu_heads);
+                   pDense9k.ms_attn, pDense9k.ms_attn_gpu, pDense9k.ms_attn_amx, pDense9k.ms_attn_ane,
+                   pDense9k.attn_gpu_heads, H3_NUM_HEADS - pDense9k.attn_gpu_heads - pDense9k.attn_ane_heads, pDense9k.attn_ane_heads);
             printf("  TRI-SILICON   Sparse (GPU+AMX+ANE) : TOTAL = %.1f ms (50L = %.1f s -> %.1f tok/s) | Lin=%.2f TFLOPS\n",
                    pSparse9k.ms_total, step50_sparse_s, 9472.0 / step50_sparse_s, lin_tf_t);
             printf("    Norm1=%.1f | QKV=%.1f | RoPE+Pool=%.1f | Scout=%.1f | SparseAttn=%.1f | Out=%.1f | Norm2=%.1f | SwiGLU=%.1f ms\n",

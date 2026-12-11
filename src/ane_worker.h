@@ -30,13 +30,36 @@ void h3_ane_load_w_only(H3AneKernel *k, const __fp16 *W_rowmajor, uint32_t ldW);
 
 // Execute compiled kernel on ANE hardware (QoS 21)
 int h3_ane_eval(H3AneKernel *k);
+int h3_ane_eval_slot(H3AneKernel *k, int slot);
 
 // Read Y[seq, oc] out of the kernel's output IOSurface (transpose [oc, seq] -> row-major [seq, oc])
 void h3_ane_read_output(H3AneKernel *k, __fp16 *Y_rowmajor, uint32_t ldY, int accumulate);
 
 // Direct raw base-pointer access to IOSurface (for zero-copy Metal <-> ANE sharing!)
+// Each kernel owns 2 ping-pong IOSurface slots (0 and 1) for race-free async double-buffering!
 void *h3_ane_input_iosurface(H3AneKernel *k);
 void *h3_ane_output_iosurface(H3AneKernel *k);
+void *h3_ane_input_iosurface_slot(H3AneKernel *k, int slot);
+void *h3_ane_output_iosurface_slot(H3AneKernel *k, int slot);
+
+// Compile a reusable weight-free dynamic exact dense FlashAttention-2 MIL kernel on ANE:
+//   Input IOSurface:  [1, head_dim, 1, 3 * seq_pad] fp16 = concat(Q^T, K^T, V^T) along spatial axis
+//   Output IOSurface: [1, head_dim, 1, seq_pad] fp16     = (softmax(Q @ K^T * scale) @ V)^T * out_scale
+//   Executes ONE complete head per ANE dispatch by tiling Q in chunks of `bq` inside MIL!
+H3AneKernel *h3_ane_compile_dyn_attn(uint32_t head_dim, uint32_t seq_pad, uint32_t bq,
+                                     float inv_sqrt_d, float out_scale);
+H3AneKernel *h3_ane_compile_dyn_attn_ex(uint32_t head_dim, uint32_t seq_pad, uint32_t bq,
+                                        uint32_t kv_chunks, int sm_axis1,
+                                        float inv_sqrt_d, float out_scale);
+
+// Execute exact dense FlashAttention-2 heads [h_begin .. h_end) on Direct ANE (zero GPU contention!)
+int h3_ane_run_attn_heads(H3AneKernel *k,
+                          const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                          __fp16 *O_out,
+                          uint32_t validS, uint32_t num_heads,
+                          uint32_t h_begin, uint32_t h_end,
+                          uint32_t prompt_k0, uint32_t prompt_k1, uint32_t prompt_q_end,
+                          float prompt_gain);
 
 void h3_ane_destroy(H3AneKernel *k);
 

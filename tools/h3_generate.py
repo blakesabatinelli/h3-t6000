@@ -155,6 +155,7 @@ def main():
     ap.add_argument("--master", type=str, default="mp4", choices=["mp4", "hevc10", "prores"],
                     help="Delivery master: mp4 (16M H.264), hevc10 (10-bit HEVC Main10), prores (10-bit 4:2:2 ProRes 422 HQ .mov)")
     ap.add_argument("--models-dir", type=str, default="models")
+    ap.add_argument("--pytorch-vae", action="store_true", help="Force legacy PyTorch MPS VisualVAE instead of bare-metal Tri-Silicon h3_vae_dec")
     ap.add_argument("--debug", action="store_true", help="Print per-block max / non-finite counts from the DiT runner")
     args = ap.parse_args()
 
@@ -172,6 +173,7 @@ def main():
     mlib        = os.path.join(root, "build", "h3_kernels.metallib")
     bin_enc     = os.path.join(root, "build", "h3_qwen3_enc")
     bin_dit     = os.path.join(root, "build", "h3_t6000")
+    bin_vae     = os.path.join(root, "build", "h3_vae_dec")
 
     for p in (dit_path, enc_path, tok_dir, vae_dir, avae_dir, mlib, bin_enc, bin_dit):
         if not os.path.exists(p):
@@ -358,83 +360,132 @@ def main():
             final_h, final_w = args.hires_height, args.hires_width
 
         # ------------------------------------------------------------------
-        # Stage 3: Exact MiniMax-H3 VisualVAE (Decoder-Only Fast Path!) + AudioVAE
+        # Stage 3: Bare-Metal Tri-Silicon VisualVAE (h3_vae_dec) + Overlapped CPU AudioVAE!
         # ------------------------------------------------------------------
-        import torch
-        from diffusers import AutoencoderKLMiniMaxH3, AutoencoderKLMiniMaxH3Audio
-        from safetensors.torch import load_file
+        import threading
 
         H_lat = final_h // 16
         W_lat = final_w // 16
-        device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-
-        print(f"[Stage 3A] Decoding Video Latents {(1, 24, T_lat, H_lat, W_lat)} via H3-VisualVAE...", flush=True)
-        t_vae = time.perf_counter()
-        v_lat = torch.from_numpy(np.fromfile(vid_bin, dtype=np.float32).reshape(1, 24, T_lat, H_lat, W_lat))
-        if not torch.isfinite(v_lat).all():
-            raise RuntimeError(f"Non-finite video latents detected ({int((~torch.isfinite(v_lat)).sum())} bad values)!")
-
         fast_dec = os.path.join(vae_dir, "decoder_fp16.safetensors")
-        if os.path.exists(fast_dec):
-            with open(os.path.join(vae_dir, "config.json")) as cf:
-                vcfg = json.load(cf)
-            vae = AutoencoderKLMiniMaxH3.from_config(vcfg)
-            vae.encoder = None
-            vae.quant_conv = None
-            sd = load_file(fast_dec, device="cpu")
-            vae.load_state_dict(sd, strict=False, assign=True)
-            del sd
-            vae.post_quant_conv.to(device)
-            vae.decoder.to(device)
+        use_baremetal_vae = (not args.pytorch_vae) and os.path.exists(bin_vae) and os.path.exists(fast_dec)
+
+        # Launch Stage 3B (BigVGAN 32 kHz Stereo AudioVAE) concurrently on background threads!
+        # Uses 2 CPU threads so it runs on idle E-cores without starving h3_vae_dec's 8 P-core AMX pool!
+        audio_err: list[BaseException] = []
+        audio_info: list[str] = []
+
+        def _decode_audio_bg():
+            try:
+                import torch
+                from diffusers import AutoencoderKLMiniMaxH3Audio
+
+                t_aud = time.perf_counter()
+                torch.set_num_threads(2)
+                a_lat = torch.from_numpy(np.fromfile(aud_bin, dtype=np.float32).reshape(2, 32, T_aud))
+                if not torch.isfinite(a_lat).all():
+                    raise RuntimeError(f"Non-finite audio latents detected ({int((~torch.isfinite(a_lat)).sum())} bad values)!")
+                avae = AutoencoderKLMiniMaxH3Audio.from_pretrained(avae_dir, torch_dtype=torch.float32).to("cpu")
+                avae.eval()
+                with torch.no_grad():
+                    am = torch.tensor(avae.config.latents_mean, dtype=torch.float32).view(1, -1, 1)
+                    ast = torch.tensor(avae.config.latents_std, dtype=torch.float32).view(1, -1, 1)
+                    audio = avae.decode(a_lat * ast + am, return_dict=False)[0]  # [2, 1, samples]
+                    pcm = audio[:, 0, :].clamp(-1.0, 1.0).transpose(0, 1).numpy()  # [samples, 2]
+                    pcm16 = (pcm * 32767.0).round().astype(np.int16)
+                del avae
+                with wave.open(wav_out, "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(32000)
+                    wf.writeframes(pcm16.tobytes())
+                audio_info.append(
+                    f"[Stage 3B] Decoded {pcm16.shape[0]/32000.0:.2f}s 32 kHz stereo audio in "
+                    f"{time.perf_counter() - t_aud:.1f}s (overlapped w/ Stage 3A!)"
+                )
+            except BaseException as exc:
+                audio_err.append(exc)
+
+        aud_thread = threading.Thread(target=_decode_audio_bg, daemon=True)
+        aud_thread.start()
+
+        t_vae = time.perf_counter()
+        if use_baremetal_vae:
+            print(f"[Stage 3A] Decoding Video Latents {(1, 24, T_lat, H_lat, W_lat)} via Bare-Metal Tri-Silicon h3_vae_dec...", flush=True)
+            vae_cmd = [
+                bin_vae, vae_dir, mlib,
+                "--latents", vid_bin,
+                "--t-lat", str(T_lat),
+                "--h-lat", str(H_lat),
+                "--w-lat", str(W_lat),
+                "--out-rgb", raw_vid,
+            ]
+            if args.no_ane:
+                vae_cmd.append("--no-ane")
+            subprocess.run(vae_cmd, check=True)
+            H_out, W_out = final_h, final_w
+            F_out = os.path.getsize(raw_vid) // (H_out * W_out * 3)
+            print(f"[Stage 3A] Decoded {F_out} frames ({W_out}x{H_out}) in {time.perf_counter() - t_vae:.1f}s", flush=True)
+
+            if args.upscale != "none":
+                rgb = np.fromfile(raw_vid, dtype=np.uint8).reshape(F_out, H_out, W_out, 3)
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                from h3_upscale import upscale_video_broadcast
+                rgb = upscale_video_broadcast(rgb, args.upscale, span_path, temporal_stab=args.vsr_temporal)
+                F_out, H_out, W_out, _ = rgb.shape
+                rgb.tofile(raw_vid)
         else:
-            vae = AutoencoderKLMiniMaxH3.from_pretrained(vae_dir, torch_dtype=torch.float16).to(device)
-        vae.eval()
+            import torch
+            from diffusers import AutoencoderKLMiniMaxH3
+            from safetensors.torch import load_file
 
-        with torch.no_grad():
-            mean = torch.tensor(vae.config.latents_mean, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
-            std  = torch.tensor(vae.config.latents_std,  device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
-            v_denorm = (v_lat.to(device) * std + mean).to(vae.post_quant_conv.weight.dtype)
-            video = decode_vae_chunked_lowmem(vae, v_denorm)  # [1, 3, F, H, W] on CPU fp32!
-            p_mean = torch.tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
-            p_std  = torch.tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1, 1)
-            video = (video * p_std + p_mean).clamp(0.0, 1.0)
-            rgb = (video[0].permute(1, 2, 3, 0).numpy() * 255.0).round().astype(np.uint8)
-        del vae
-        if device.type == "mps":
-            torch.mps.empty_cache()
-        F_out, H_out, W_out, _ = rgb.shape
-        print(f"[Stage 3A] Decoded {F_out} frames ({W_out}x{H_out}) in {time.perf_counter() - t_vae:.1f}s", flush=True)
+            device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+            print(f"[Stage 3A] Decoding Video Latents {(1, 24, T_lat, H_lat, W_lat)} via PyTorch MPS H3-VisualVAE...", flush=True)
+            v_lat = torch.from_numpy(np.fromfile(vid_bin, dtype=np.float32).reshape(1, 24, T_lat, H_lat, W_lat))
+            if not torch.isfinite(v_lat).all():
+                raise RuntimeError(f"Non-finite video latents detected ({int((~torch.isfinite(v_lat)).sum())} bad values)!")
 
-        # ------------------------------------------------------------------
-        # Stage 4 (Optional): Broadcast SPAN VSR + Temporal Anti-Shimmer!
-        # ------------------------------------------------------------------
-        if args.upscale != "none":
-            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-            from h3_upscale import upscale_video_broadcast
-            rgb = upscale_video_broadcast(rgb, args.upscale, span_path, temporal_stab=args.vsr_temporal)
+            if os.path.exists(fast_dec):
+                with open(os.path.join(vae_dir, "config.json")) as cf:
+                    vcfg = json.load(cf)
+                vae = AutoencoderKLMiniMaxH3.from_config(vcfg)
+                vae.encoder = None
+                vae.quant_conv = None
+                sd = load_file(fast_dec, device="cpu")
+                vae.load_state_dict(sd, strict=False, assign=True)
+                del sd
+                vae.post_quant_conv.to(device)
+                vae.decoder.to(device)
+            else:
+                vae = AutoencoderKLMiniMaxH3.from_pretrained(vae_dir, torch_dtype=torch.float16).to(device)
+            vae.eval()
+
+            with torch.no_grad():
+                mean = torch.tensor(vae.config.latents_mean, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
+                std  = torch.tensor(vae.config.latents_std,  device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
+                v_denorm = (v_lat.to(device) * std + mean).to(vae.post_quant_conv.weight.dtype)
+                video = decode_vae_chunked_lowmem(vae, v_denorm)  # [1, 3, F, H, W] on CPU fp32!
+                p_mean = torch.tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
+                p_std  = torch.tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1, 1)
+                video = (video * p_std + p_mean).clamp(0.0, 1.0)
+                rgb = (video[0].permute(1, 2, 3, 0).numpy() * 255.0).round().astype(np.uint8)
+            del vae
+            if device.type == "mps":
+                torch.mps.empty_cache()
             F_out, H_out, W_out, _ = rgb.shape
-        rgb.tofile(raw_vid)
+            print(f"[Stage 3A] Decoded {F_out} frames ({W_out}x{H_out}) in {time.perf_counter() - t_vae:.1f}s", flush=True)
 
-        print(f"[Stage 3B] Decoding Stereo Audio Latents {(2, 32, T_aud)} via H3-AudioVAE (BigVGAN 32kHz)...", flush=True)
-        t_aud = time.perf_counter()
-        a_lat = torch.from_numpy(np.fromfile(aud_bin, dtype=np.float32).reshape(2, 32, T_aud))
-        if not torch.isfinite(a_lat).all():
-            raise RuntimeError(f"Non-finite audio latents detected ({int((~torch.isfinite(a_lat)).sum())} bad values)!")
-        avae = AutoencoderKLMiniMaxH3Audio.from_pretrained(avae_dir, torch_dtype=torch.float32).to("cpu")
-        avae.eval()
-        with torch.no_grad():
-            am = torch.tensor(avae.config.latents_mean, dtype=torch.float32).view(1, -1, 1)
-            ast = torch.tensor(avae.config.latents_std, dtype=torch.float32).view(1, -1, 1)
-            audio = avae.decode(a_lat * ast + am, return_dict=False)[0]  # [2, 1, samples]
-            pcm = audio[:, 0, :].clamp(-1.0, 1.0).transpose(0, 1).numpy()  # [samples, 2]
-            pcm16 = (pcm * 32767.0).round().astype(np.int16)
-        del avae
-        with wave.open(wav_out, "wb") as wf:
-            wf.setnchannels(2)
-            wf.setsampwidth(2)
-            wf.setframerate(32000)
-            wf.writeframes(pcm16.tobytes())
-        print(f"[Stage 3B] Decoded {pcm16.shape[0]/32000.0:.2f}s 32 kHz stereo audio in {time.perf_counter() - t_aud:.1f}s", flush=True)
+            if args.upscale != "none":
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                from h3_upscale import upscale_video_broadcast
+                rgb = upscale_video_broadcast(rgb, args.upscale, span_path, temporal_stab=args.vsr_temporal)
+                F_out, H_out, W_out, _ = rgb.shape
+            rgb.tofile(raw_vid)
+
+        aud_thread.join()
+        if audio_err:
+            raise audio_err[0]
+        if audio_info:
+            print(audio_info[0], flush=True)
 
         # Mux via Apple Silicon Hardware Media Engine (H.264 / 10-bit HEVC Main10 / 10-bit ProRes 422 HQ)
         out_path = args.out

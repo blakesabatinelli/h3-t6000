@@ -1,6 +1,7 @@
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 
 #include "h3_common.h"
@@ -298,6 +299,7 @@ int main(int argc, const char **argv) {
         int mode_b = 0;
         uint64_t seed = 42ULL;
         BOOL use_ane = YES;
+        BOOL use_ane_attn = YES;
 
         int debug_layers = 0;
         // fl2va keyframes: conditioning rows that are fed every step and never updated
@@ -334,6 +336,7 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--sparse-pct") == 0    && i + 1 < argc) sparse_pct  = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--dense-attn") == 0)                    dense_attn  = 1;
             else if (strcmp(argv[i], "--no-ane") == 0)                        use_ane     = NO;
+            else if (strcmp(argv[i], "--no-ane-attn") == 0)                   use_ane_attn = NO;
             else if (strcmp(argv[i], "--debug") == 0)                         debug_layers = 1;
             else if (strcmp(argv[i], "--keyframes") == 0        && i + 1 < argc) kf_path        = argv[++i];
             else if (strcmp(argv[i], "--keyframe-anchors") == 0 && i + 1 < argc) kf_anchors     = argv[++i];
@@ -568,6 +571,7 @@ int main(int argc, const char **argv) {
 
         double t_init0 = h3_now_sec();
         H3BlockEngine *engine = [[H3BlockEngine alloc] initWithDevice:dev library:lib maxSeqLen:fullL.seq_len enableAne:use_ane];
+        engine.enableAneAttn = use_ane_attn;
         // AdaLN slots: 3 (base), 4 (adaptive hires OR keyframes), 5 (keyframe-anchored adaptive hires!)
         engine.modSlots = (adaptive_hires && fullL.num_keyframe_rows > 0u) ? 5u
                         : ((adaptive_hires || fullL.num_keyframe_rows > 0u) ? 4u : 3u);
@@ -900,9 +904,9 @@ int main(int argc, const char **argv) {
                 fflush(stdout);
             }
             const double t_step0 = h3_now_sec();
-            double sum_dma_ms = 0.0, sum_attn_ms = 0.0, sum_attn_g = 0.0, sum_attn_a = 0.0;
+            double sum_dma_ms = 0.0, sum_attn_ms = 0.0, sum_attn_g = 0.0, sum_attn_a = 0.0, sum_attn_n = 0.0;
             double sum_lin_g = 0.0, sum_lin_a = 0.0, sum_lin_n = 0.0;
-            uint32_t last_hgpu = H3_NUM_HEADS;
+            uint32_t last_hgpu = H3_NUM_HEADS, last_hane = 0u;
             id<MTLIOCommandBuffer> dmaCb = enqueue_block_dma(ioQueue, ioFile, ring[0], hdr.off_blocks, hdr.block_stride);
 
             for (uint32_t l = 0; l < hdr.logical_layers; ++l) {
@@ -962,10 +966,12 @@ int main(int argc, const char **argv) {
                 sum_attn_ms += bp.ms_attn;
                 sum_attn_g  += bp.ms_attn_gpu;
                 sum_attn_a  += bp.ms_attn_amx;
+                sum_attn_n  += bp.ms_attn_ane;
                 sum_lin_g   += bp.ms_lin_gpu;
                 sum_lin_a   += bp.ms_lin_amx;
                 sum_lin_n   += bp.ms_lin_ane;
                 last_hgpu    = bp.attn_gpu_heads;
+                last_hane    = bp.attn_ane_heads;
 
                 if (debug_layers) {
                     const float *hp = (const float *)bufH.contents;
@@ -1036,26 +1042,32 @@ int main(int argc, const char **argv) {
                 shift_bg_out[d] = sb; scale_bg_out[d] = cb;
             }
 
-            // Normalize FP32 video (fg/bg!) & audio rows directly (overflow-proof!)
-            for (uint32_t r = 0; r < NV + N_audio; ++r) {
-                const float *hr = ((const float *)bufH.contents) + (size_t)r * H3_HIDDEN_SIZE;
+            // Normalize FP32 video (fg/bg!) & audio rows in parallel across all P-cores!
+            const float *bufH_f32 = (const float *)bufH.contents;
+            const uint32_t *m2r_ptr = CurL->morton_to_raster;
+            const float *svo = shift_v_out, *cvo = scale_v_out;
+            const float *sao = shift_a_out, *cao = scale_a_out;
+            const float *sbo = shift_bg_out, *cbo = scale_bg_out;
+            dispatch_apply(NV + N_audio, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t r_sz) {
+                const uint32_t r = (uint32_t)r_sz;
+                const float *hr = bufH_f32 + (size_t)r * H3_HIDDEN_SIZE;
                 float *dst = proj_tmp + (size_t)r * H3_HIDDEN_SIZE;
                 double sq = 0.0;
                 for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) sq += (double)hr[d] * (double)hr[d];
                 float inv = (float)(1.0 / sqrt(sq / (double)H3_HIDDEN_SIZE + (double)H3_NORM_EPS));
                 const float *sh, *sc;
                 if (r < NV) {
-                    int bg = (adaptive_hires && !step_coarse && vid_is_bg[CurL->morton_to_raster[r]]);
-                    sh = bg ? shift_bg_out : shift_v_out;
-                    sc = bg ? scale_bg_out : scale_v_out;
+                    int bg = (adaptive_hires && !step_coarse && vid_is_bg[m2r_ptr[r]]);
+                    sh = bg ? sbo : svo;
+                    sc = bg ? cbo : cvo;
                 } else {
-                    sh = shift_a_out;
-                    sc = scale_a_out;
+                    sh = sao;
+                    sc = cao;
                 }
                 for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) {
                     dst[d] = (hr[d] * inv * (float)norm_out_norm[d]) * (1.0f + sc[d]) + sh[d];
                 }
-            }
+            });
 
             // FP32 Output Heads: proj_out (5376 -> 96) & audio_proj_out (5376 -> 32)
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
@@ -1139,9 +1151,10 @@ int main(int argc, const char **argv) {
             double rss = current_phys_footprint_gib();
             if (rss > peak_rss) peak_rss = rss;
 
-            printf("  Step %u/%u | t_v=%.3f t_a=%.3f | S=%5u (topk=%2u) | %5.1fs | %.1f tok/s | Attn=%.1fs(G=%.1f/A=%.1f h=%u/%u) Lin(G=%.1f/A=%.1f/N=%.1f) DMA=%.0fms | RSS=%.2f GiB%s\n",
+            printf("  Step %u/%u | t_v=%.3f t_a=%.3f | S=%5u (topk=%2u) | %5.1fs | %.1f tok/s | Attn=%.1fs(G=%.1f/A=%.1f/N=%.1f h=%u/%u/%u) Lin(G=%.1f/A=%.1f/N=%.1f) DMA=%.0fms | RSS=%.2f GiB%s\n",
                    step + 1u, steps, t_v, t_a, S, topk, step_sec, (double)fullL.seq_len / step_sec,
-                   sum_attn_ms * 1e-3, sum_attn_g * 1e-3, sum_attn_a * 1e-3, last_hgpu, H3_NUM_HEADS - last_hgpu,
+                   sum_attn_ms * 1e-3, sum_attn_g * 1e-3, sum_attn_a * 1e-3, sum_attn_n * 1e-3,
+                   last_hgpu, H3_NUM_HEADS - last_hgpu - last_hane, last_hane,
                    sum_lin_g * 1e-3, sum_lin_a * 1e-3, sum_lin_n * 1e-3, sum_dma_ms, rss,
                    (step_bad_v + step_bad_a) ? " [NON-FINITE!]" : "");
             fflush(stdout);

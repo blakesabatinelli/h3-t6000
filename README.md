@@ -1,138 +1,169 @@
-# `h3-t6000`: Bare-Metal Single-Model, Single-Chip MiniMax-H3 Engine for Apple M1 Pro
+# `h3-t6000`
 
-Zero-framework C11 / Objective-C++ / Metal 3.2 / inline AMX / Direct ANE (`_ANEInMemoryModel`) inference engine built specifically for **MiniMax-H3** (33.12B joint video+audio Omni-Transformer + 50-layer Qwen3-VL-32B multimodal conditioner + H3-VisualVAE + H3-AudioVAE) on a **16 GB Apple M1 Pro laptop**.
+**Generate synchronized video + stereo audio from text or keyframes right on a 16 GB Apple M1 Pro laptop.**
 
----
-
-## Performance & Why It Matters
-
-Running the full MiniMax-H3 multimodal stack (`~65B+` combined parameters, **~140 GB in BF16**) normally requires an 80 GB+ data-center GPU (H100/A100) and fails immediately with OOM on a 16 GB laptop. `h3-t6000` executes all four models natively on a single 2021 **Apple M1 Pro (`MacBookPro18,1`, 10-CPU / 16-GPU / 16-ANE, 16 GB unified RAM)** in **`~2.0–2.7 GiB` peak DiT RAM** with **`0 ms` NVMe stall**—delivering **3.48×** the FP16 compute ceiling of Apple's own Metal Performance Shaders (`MPS`).
-
-### 1. Laptop Footprint vs. Naive PyTorch / Diffusers
-
-| Resource / Capability | Naive PyTorch / Diffusers (BF16) | `h3-t6000` on 16 GB M1 Pro | Improvement |
-|---|---|---|---|
-| **Active Peak RAM (50L DiT)** | `> 70 GiB` (OOM on 16 GB Mac) | **`1.98 – 2.73 GiB`** (zero swap) | **~30× lower RAM** |
-| **Active Peak RAM (50L Qwen3-VL-32B)** | `~64 GiB` | **`0.54 – 0.66 GiB`** | **~100× lower RAM** |
-| **13.01B AdaLN Parameter Table** | `26.02 GB` (BF16) | **`92.3 MB`** (Chebyshev-SVD INT8) | **282× smaller** |
-| **VisualVAE On-Disk Footprint** | `9.7 GB` (3 FP32 shards) | **`5.2 GB`** (`decoder_fp16` + `encoder_fp32`) | **1.86× smaller** |
-| **NVMe Weight Streaming Stall** | Blocking / swap thrash | **`0 ms`** (`160–191 GiB` streamed, QD8 ring) | **100% hidden I/O** |
-
-### 2. Tri-Silicon Compute Throughput (`MacBookPro18,1`, M1 Pro)
-
-Instead of leaving the CPU coprocessors and Neural Engine idle while the GPU runs, `h3-t6000` executes **GPU + Dual-AMX + Direct ANE simultaneously** on every linear slab and **GPU + Dual-AMX simultaneously** on FlashAttention-2 with live online load balancing:
-
-| Compute Backend / Kernel | Measured Throughput / Latency | Speedup vs. Baseline |
-|---|---|---|
-| Apple `MPSMatrixMultiplication` (FP16 ceiling, GPU only) | `3.24 TFLOPS` | `1.00×` (baseline) |
-| Bare-metal `64×64` SLC-Swizzled Metal GPU GEMM | `4.00 TFLOPS` | `1.23×` |
-| Bare-metal 8-Thread `AMX_FMA16` K-Chunked (FP16→FP32) | `4.57 – 5.13 TFLOPS` | `1.41 – 1.58×` |
-| Dual-Silicon (`GPU + Dual-AMX` concurrent) | `7.72 TFLOPS` | `2.38×` |
-| **Tri-Silicon (`GPU + Dual-AMX + Direct ANE` concurrent)** | **`11.29 TFLOPS`** | **`3.48×` Apple MPS** |
-| **Co-Executed Dense FlashAttention-2 (`S = 9,472`, 56 heads)** | `1,890 → 1,025 ms/blk` (`G=51.7s / A=51.6s`) | **`1.84×`** (0% quality loss) |
-| **Co-Executed `SVG-EAR` Sparse FlashAttn (`S = 9,472`, 25%)** | `1,144 → 205 ms/blk` (**`55.4 s/step`**, `170.9 tok/s`) | **`5.57×`** attn (`cos = 0.9951` real 124f) |
-
-### 3. End-to-End Real-Weight Pipeline Timings (M1 Pro 16 GB)
-
-| Stage / Workload | Real-Weight Measured Time | Peak RSS | Notes |
-|---|---|---|---|
-| **Stage K** — Keyframe VAE Encode (`encoder_fp32.safetensors`) | `12.1 s` (1 img) / `17.3 s` (2 imgs) | `< 1.0 GiB` | Bit-exact (`0.00e+00`) vs FP32 shards |
-| **Stage 0.5** — Qwen3-VL Vision Tower (`3× DeepStack + 3D mRoPE`) | `11.3 s` (1 img) / `12.5 s` (2 imgs) | `~1.2 GiB` | `240` / `480` exact visual tokens |
-| **Stage 1** — 50L Qwen3-VL-32B Conditioner (`h3_qwen3_enc`, FP32 res) | `4.69 s` (103 tok) / `13.1 s` (544 vis+txt) | **`0.54 – 0.66 GiB`** | `41.6 tok/s`, lazy `pread()` vocab |
-| **Stage 2** — W4 4-Step Exact Dense (`640×384`, 124f / 5.17 s) | **`450.9 s` (`7.51 min`)** (`100.2 s` peak step) | **`2.63 GiB`** | `G=36.7 / A=37.0 / N=37.3 s`, `DMA=0 ms` |
-| **Stage 2** — W8 8-Step FL2VA (`384×640`, 39f, 2 KFs, Step-Adaptive Sparse) | **`335.4 s` (`5.59 min`)** (`102.3 tok/s`) | **`2.03 GiB`** | Steps 1–2 dense, Steps 3–8 co-exec sparse |
-| **Stage 3A** — Stripped FP16 VisualVAE (`decoder_fp16.safetensors`) | `130.8 s` (`124f` `640×384`) | `< 5.0 GiB` | Chunk-to-CPU streaming, zero swap |
-| **Stage 3B** — BigVGAN Stereo AudioVAE (`32 kHz` stereo) | `5.7 – 9.2 s` | `< 0.8 GiB` | Synchronized stereo foley + music |
-| **Stage 4** — Folded `SPAN2x` Broadcast VSR (`→ 1080×1800`) + 10-Bit Master | **`15.0 s`** (`39f`) / `~45 s` (`124f`) + `< 1 s` mux | `< 1.0 GiB` | Hardware 10-bit HEVC Main10 / ProRes 422 HQ |
-| **Full End-to-End 5.17 s Clip (`640×384`, 4-Step W4 + Stereo MP4)** | **`601.6 s` (`10.0 min`)** | **`2.63 GiB` DiT** | Complete prompt → playable MP4 |
-
-### 4. Verified Numerical Fidelity (Zero Silent Precision Collapse)
-
-| Check | Measured Accuracy | Status |
-|---|---|---|
-| Single Transformer Block vs. Independent FP64 Reference (`S = 128`) | `rel_l2 = 5.01e-5`, `max_err = 1.34e-4` | **PASS** |
-| Native W8 Symmetric INT8 Kernels vs. FP64 Reference | Dequant `0.00e+00`, GEMM `rel_l2 = 2.09e-4` | **PASS** |
-| Tri-Silicon (`GPU+AMX+ANE`) vs. Dual-Silicon (`50.9M` scalars) | `rel_l2 = 1.38e-4`, `max_diff = 4.80e-4` (`NaN/Inf = 0`) | **PASS** |
-| Full 50-Layer Real MiniMax-H3 Tri-Silicon vs. Dual-Silicon (`S = 5,504`) | Video **`cos = 0.999986`**, Audio **`cos = 0.999906`** | **PASS** |
-| GPU vs. Dual-AMX Co-Exec `SVG-EAR` FlashAttn-2 + High-Cube Scout (`K=160/347`) | `rel_l2 = 8.37e-4` (EAR), `322×` tighter MSE vs drop | **PASS** |
-| Real-Weight 124f `SVG-EAR 25%` (Steps 1–2 Dense, 3–4 EAR) vs. 100% Dense | Video **`cos = 0.9951`**, Audio **`cos = 0.9986`** (`25.2 dB`) | **PASS** |
-| Chebyshev-SVD AdaLN Basis (`r = 16`, continuous $\forall t \in [0,1]$) | `SVD trunc_err = 3.28e-7`, `2.58 ms / block` | **PASS** |
-| Pre-Folded `SPAN2x` VSR & Stripped `encoder_fp32.safetensors` vs. Reference | **`0.00e+00`** (bit-exact FP32) | **PASS** |
+Running **MiniMax-H3** (a 65B+ parameter multimodal video+audio stack) normally requires an 80 GB+ data-center GPU like an H100 and crashes immediately out of memory on a laptop. `h3-t6000` is a custom, from-scratch inference engine built directly for Apple Silicon so the entire pipeline—language understanding, video+audio generation, video decoding, upscaling, and mastering—runs locally on a 2021 16 GB MacBook Pro using **under 3 GB of active memory**.
 
 ---
 
-## Key Bare-Metal & Mathematical Techniques
+## What It Does
 
-1. **SLC-Locked Tri-Silicon Broadcast + Zero-Redundant ANE Packing**: Unpacks W4 OrbitQuant or zero-LUT W8 (`char4`) weights into FP16 slabs and executes GPU (`64×64` SLC-swizzled MMA), Dual-AMX (`AMX_FMA16` 512-step K-chunked FP16→FP32 NEON flush), and Direct ANE (weight-free dynamic MIL `4×1344` K-chunked `IOSurface↔MTLBuffer`, dynamically sized to ~38–40% of `maxSeqLen`, reusing packed `X` across Q/K/V and all 16 gate/up slabs — eliminating 850 dispatches/step) concurrently with online adaptive load balancing.
-2. **Co-Executed GPU + Dual-AMX Dense & Sparse FlashAttention-2**: `11 KB`-TG zero-copy Apple7 GPU kernels (`exp2` SFU + `-1e20f` sentinel) run concurrently with L2-resident 8-thread bare-metal `AMX_FMA16` FlashAttention-2 kernels (`BQ=32, BK=64`, pre-scaled `Q/sqrt(128)`, degree-5 NEON `exp2` `<2e-7` err, FP32 output accumulator) with live online head-split balancing (`~28/28`) and step-adaptive sparsity (Steps 1–2 100% dense; audio, text, vision, and keyframe tokens always 100% dense).
-3. **Full BF16→FP16 Overflow Protection (FP32 Residual + Per-Token `2^{-e_i}` BFP SwiGLU + `2^{-6}` `to_out` Scaling)**: Keeps both the DiT and 50L Qwen3-VL-32B residual streams in FP32 with max-scaled overflow-proof RMSNorm, places every SwiGLU token peak in `[2.0, 4.0)` via exact exponent shift (0 ULP mantissa loss, clamped `silu` under `-ffast-math`), and folds `1/64 → ×64` scaling into FlashAttention/`to_out` (raising `to_out`'s FP16 ceiling 64× to `4.19M` with zero extra FLOPs).
-4. **Chebyshev-SVD 1-D Analytic Manifold Collapse**: Compresses 13.01B AdaLN weights (`26.02 GB` BF16) to **`92.3 MB`** INT8 (`trunc_err = 3.28e-7`, continuous $\forall t \in [0, 1]$) and collapses `norm_out.linear` (`57.8 MB → 672 KB` FP32, `168×` faster, `1.22e-9` error).
-5. **Coupled Dual-Clock `IF-AB2-u` + Multimodal Keyframe/Vision Stack**: Closed-form singularity-free canonical-$u$ 2nd-order ODE solver (`--ode-beta`, `--knot-gamma`), full Qwen3-VL Vision Tower (`3× DeepStack` + 3D interleaved mRoPE), and 10-bit Apple Silicon Media Engine mastering (`hevc_videotoolbox` Main10 / `prores_videotoolbox` 422 HQ).
-6. **Zero-Stall QD8 NVMe Ping-Pong Ring (`MTLIOCommandQueue`)**: Streams 16 KB page-aligned `.h3m1` (`10.76 GiB` W4 / `20.09 GiB` W8) and `.h3enc` (`14.22 GiB`) layers concurrently with **`0 ms`** steady-state I/O stall and lazy `pread()` vocabulary lookup (`0 MiB` table RAM).
+- **Text to Video + Synchronized Stereo Sound:** Describe a scene, its ambient soundscape, foley, or dialogue, and render a ready-to-play MP4 with matched stereo audio.
+- **Animate From First & Last Frames (`fl2va`):** Pass a starting image, an ending image, or both, and generate smooth motion bridging them.
+- **Built-In Broadcast Upscaling & Mastering:** Upscale clips to crisp **1080p or 4K** using pre-folded `SPAN2x` super-resolution with temporal anti-shimmer, then master straight to **10-bit HEVC Main10** or **10-bit 4:2:2 ProRes 422 HQ** with 48 kHz broadcast stereo audio.
+- **Uses the Whole Chip at Once:** Instead of leaving half your Mac idle while the GPU grinds, `h3-t6000` splits every layer simultaneously across the **GPU, CPU matrix coprocessors (Dual-AMX), and Apple Neural Engine (ANE)** while streaming weights cleanly from the SSD with zero stall.
 
-## Build & Run
+---
+
+## How Fast Is It?
+
+Measured end-to-end (prompt → finished playable stereo MP4) on a **16 GB Apple M1 Pro (`MacBookPro18,1`)** for a full **5.17-second clip (`640×384`, 124 frames @ 24 fps + stereo audio)**:
+
+| Render Mode | Total Time | Time per Second of Video | Notes |
+|---|---:|---:|---|
+| **Exact Quality (4-Step W4, 100% Dense)** | **6.8 min (`408.9 s`)** | **`79.1 s / sec`** | Bit-faithful exact attention on all 4 steps (down from `10.0 min`) |
+| **Fast High-Quality (4-Step W4 + `SVG-EAR 25%`)** | **6.4 min (`384.4 s`)** | **`74.4 s / sec`** | Steps 1–2 exact dense, Steps 3–4 error-aware sparse (`cos = 0.995+`) |
+| **Visual Decoding Alone (124 frames)** | **64.7 s** | **`12.5 s / sec`** | Custom Tri-Silicon decoder (`2.0×` faster than PyTorch MPS's `130.8 s`) |
+| **1080p Broadcast Upscale (`SPAN2x` + 10-bit HEVC)** | **+15 s (`39f`) / +45 s (`124f`)** | — | Hardware VideoToolbox encoding (`< 1 s` mux) |
+
+---
+
+## Quick Start
+
+### 1. Build the Engine
 
 ```bash
-# Build all binaries + Metal shader library
 make all
+```
 
-# Run hardware microbenchmarks & FP64/W8/Sparse parity suites
-make run-m1    # Silicon gate, W4 simd_shuffle LUT, Dual-AMX, QD8 NVMe ring
-make run-m2    # Chebyshev-SVD AdaLN, FP64 block parity, Co-Exec Dense/Sparse Attn & W8 parity
-make run-ane   # Direct ANE dynamic MIL sweep & 11.3 TFLOPS Tri-Silicon benchmark
+This builds the bare-metal binaries (`build/h3_qwen3_enc`, `build/h3_t6000`, `build/h3_vae_dec`) and compiles the Metal shader library (`build/h3_kernels.metallib`).
 
+### 2. One-Time Model Setup
+
+```bash
 # Stream-pack W8 + 8-step v1.2 Turbo (recommended highest quality, 20.09 GiB on disk)
 uv run --with numpy --with huggingface_hub --with hf-xet tools/pack_h3m1.py --stream-hf \
   --quant w8 \
   --turbo-lora models/lora/minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors \
   --out models/minimax_h3_dit_w8_8step.h3m1
 
-# Pre-pack stripped decoder-only FP16 VisualVAE (9.7 GiB -> 4.5 GiB)
+# Pre-pack the decoder-only FP16 VisualVAE (9.7 GiB -> 4.5 GiB, streamed directly by h3_vae_dec)
 uv run --with torch --with diffusers --with safetensors --with numpy tools/pack_vae_decoder.py
 
-# Recommended W8 8-Step Broadcast 1080p Render (clean single-stage -> SPAN 1080p -> 10-bit HEVC)
+# Optional (for first/last keyframe conditioning): extract Qwen3-VL vision weights (~1.1 GB FP16)
+uv run --with torch --with numpy --with safetensors --with huggingface_hub python3 tools/extract_qwen3vl_vision.py
+```
+
+### 3. Render a Clip
+
+**Fast 5.17 s Clip (4-Step W4 + Stereo MP4, ~6.4–6.8 min end-to-end):**
+```bash
+caffeinate -i uv run --with torch --with diffusers --with accelerate --with tokenizers --with safetensors --with numpy --with pillow \
+  tools/h3_generate.py \
+  --prompt "integrated_multimodal_description: [Shot 1] A cinematic medium-wide tracking shot of a golden retriever running joyfully along a sunlit sandy beach at golden hour, warm orange sunlight sparkling across gentle turquoise ocean waves rolling onto the wet shoreline, soft sea spray in the air, natural film grain, shallow depth of field. overall_soundscape: Rhythmic ocean waves breaking and washing over sand, soft coastal breeze, and light pawsteps on wet beach sand. non_diegetic_music: N/A" \
+  --height 384 --width 640 --frames 124 --steps 4 --shift-v 6.0 --shift-a 3.0 --sparse-pct 25 --mode A --seed 42 \
+  --out clip_w4.mp4
+```
+*(Omit `--sparse-pct 25` to force 100% exact dense attention on all 4 steps.)*
+
+**Highest-Quality 1080p 10-Bit Broadcast Render (W8 8-Step + `SPAN2x` + HEVC Main10):**
+```bash
 caffeinate -i uv run --with torch --with diffusers --with transformers --with accelerate --with tokenizers --with safetensors --with numpy --with pillow \
   tools/h3_generate.py \
+  --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
   --dit models/minimax_h3_dit_w8_8step.h3m1 \
-  --prompt "integrated_multimodal_description: [Shot 1] A cinematic medium-wide tracking shot of a golden retriever running joyfully along a sunlit sandy beach at golden hour, warm orange sunlight sparkling across gentle turquoise ocean waves rolling onto the wet shoreline, soft sea spray in the air, natural film grain, shallow depth of field. overall_soundscape: Rhythmic ocean waves breaking and washing over sand, soft coastal breeze, and light pawsteps on wet beach sand. non_diegetic_music: N/A" \
   --height 384 --width 640 --frames 124 --steps 8 --shift-v 12.0 --shift-a 3.0 --sparse-pct 25 --mode A --seed 42 \
   --upscale 1080p --master hevc10 \
   --out clip_w8_1080p.mp4
-
-# Standard 4-Step W4 Exact Dense Full-Clip Render (640x384, 5.17s + 32 kHz stereo, ~10 min end-to-end)
-caffeinate -i uv run --with torch --with diffusers --with accelerate --with tokenizers --with safetensors --with numpy --with pillow \
-  tools/h3_generate.py \
-  --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
-  --height 384 --width 640 --frames 124 --steps 4 --shift-v 6.0 --shift-a 3.0 --mode A --seed 42 \
-  --out clip_w4.mp4
 ```
 
-## First / Last Frame Conditioning (`fl2va`) + Broadcast Mastering
-
-Start a clip from an image, end it on one, or both. `h3-t6000` runs MiniMax-H3's full `fl2va` conditioning stack:
-1. **Stage 0.5 Qwen3-VL Vision Tower** (`tools/extract_qwen3vl_vision.py`, `tools/h3_vision.py`): Prepends `<Picture i>: ` + vision block tokens with exact **3× DeepStack** injection after layers `0..2`, **3D interleaved mRoPE**, and per-row `--text-tags`.
-2. **Stage 2 Native Single-Stage W8 8-Step DiT**: Encodes keyframes into VAE latents held at `t = 0.999` with Steps 1–2 running 100% exact dense attention and Steps 3–8 running GPU+Dual-AMX co-executed Audio/Keyframe-Exact Sparse FlashAttention-2.
-3. **Stage 4 Broadcast Super-Resolution & 10-Bit Mastering** (`tools/h3_upscale.py`): Pre-folded PyTorch MPS `SPAN2x` (`2xNomosUni_span_multijpg`, 4.3 MB, bit-exact `0.00e+00` vs `spandrel`) with motion-gated temporal anti-shimmer (`--upscale 1080p|4k`) + hardware Apple Silicon **10-bit HEVC Main10** (`--master hevc10`) or **10-bit 4:2:2 ProRes 422 HQ** (`--master prores`) + 48 kHz EBU R128 broadcast stereo.
-
+**Animate From a Starting (and/or Ending) Image (`fl2va`):**
 ```bash
-# One-time extraction of Qwen3-VL vision weights (~1.1 GB FP16; shard cache auto-purged)
-uv run --with torch --with numpy --with safetensors --with huggingface_hub python3 tools/extract_qwen3vl_vision.py
-
-# Full on-device 1080p 10-bit broadcast render from a starting keyframe (clean single-stage -> SPAN 1080p)
-caffeinate -i uv run \
-  --with torch --with diffusers --with transformers --with accelerate --with tokenizers \
-  --with safetensors --with numpy --with pillow \
+caffeinate -i uv run --with torch --with diffusers --with transformers --with accelerate --with tokenizers --with safetensors --with numpy --with pillow \
   tools/h3_generate.py \
   --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
   --first-frame keyframes/start.png \
   --dit models/minimax_h3_dit_w8_8step.h3m1 --steps 8 --shift-v 12.0 --sparse-pct 25 \
   --height 640 --width 384 --frames 124 \
-  --upscale 1080p --master hevc10 --mode A --out shot_1080p.mp4
+  --upscale 1080p --master hevc10 --mode A \
+  --out shot_1080p.mp4
 ```
+- Pass `--last-frame keyframes/end.png` as well to bridge two keyframes (`--first-frame` is stretched to the canvas; `--last-frame` given together with it is cover-cropped, matching the released model rule).
+- Pass `--master prores` for 10-bit 4:2:2 ProRes 422 HQ `.mov` delivery, or `--pytorch-vae` to fall back to the legacy PyTorch MPS VisualVAE decoder.
+- See `PROMPTING_TEMPLATE.md` for ready-to-use prompt templates covering T2VA, I2VA, FL2VA, dialogue, and ProRes mastering.
 
-- `--first-frame` is stretched onto the canvas; `--last-frame` given together with it is cover-cropped (the released rule).
-- Keyframe encoding loads `models/vae/encoder_fp32.safetensors` (`721 MB` stripped encoder-only pack) or falls back to the original VAE shards.
-- See `PROMPTING_TEMPLATE.md` for ready-to-run templates covering T2VA, I2VA, FL2VA, dialogue, and ProRes mastering.
+---
 
-Layout, rotary positions, row packing and noise mixing are checked against the diffusers implementation by
-`tools/parity/check_keyframe_layout.py`; fitting and encoding live in `tools/h3_keyframes.py`.
+## Under the Hood (Technical Details)
+
+`h3-t6000` is a zero-framework C11 / Objective-C++ / Metal 3.2 / inline AMX / Direct ANE (`_ANEInMemoryModel`) engine targeting **MiniMax-H3** (33.12B joint video+audio Omni-Transformer + 50-layer Qwen3-VL-32B multimodal conditioner + 36-layer ViT H3-VisualVAE + BigVGAN H3-AudioVAE) on a single **Apple M1 Pro (`MacBookPro18,1`, 10-CPU / 16-GPU / 16-ANE, 16 GB unified RAM)**.
+
+### 1. Memory & Storage Footprint vs. Naive PyTorch / Diffusers
+
+| Resource / Capability | Naive PyTorch / Diffusers (BF16) | `h3-t6000` on 16 GB M1 Pro | Improvement |
+|---|---|---|---|
+| **Active Peak RAM (50L DiT)** | `> 70 GiB` (OOM on 16 GB Mac) | **`2.03 – 3.03 GiB`** (zero swap) | **~25–30× lower RAM** |
+| **Active Peak RAM (50L Qwen3-VL-32B)** | `~64 GiB` | **`0.54 – 0.66 GiB`** | **~100× lower RAM** |
+| **Active Peak RAM (36L ViT VisualVAE)** | `~10+ GiB` (swap thrash) | **`1.54 – 2.91 GiB`** (`h3_vae_dec`) | **~4× lower RAM** |
+| **13.01B AdaLN Parameter Table** | `26.02 GB` (BF16) | **`92.3 MB`** (Chebyshev-SVD INT8) | **282× smaller** |
+| **VisualVAE On-Disk Footprint** | `9.7 GB` (3 FP32 shards) | **`5.2 GB`** (`decoder_fp16` + `encoder_fp32`) | **1.86× smaller** |
+| **NVMe Weight Streaming Stall** | Blocking / swap thrash | **`0 ms`** (`QD8` ping-pong ring) | **100% hidden I/O** |
+
+### 2. Tri-Silicon Compute Throughput (`MacBookPro18,1`, M1 Pro)
+
+Every linear projection and exact dense attention pass executes across **GPU + Dual-AMX + Direct ANE simultaneously** with live online load balancing:
+
+| Compute Backend / Kernel | Measured Throughput / Latency | Speedup vs. Baseline |
+|---|---|---|
+| Apple `MPSMatrixMultiplication` (FP16 ceiling, GPU only) | `3.24 TFLOPS` | `1.00×` (baseline) |
+| Bare-metal `64×64` SLC-Swizzled Metal GPU GEMM | `4.00 TFLOPS` | `1.23×` |
+| Bare-metal 8-Thread `AMX_FMA16` K-Chunked (FP16→FP32) | `4.40 – 5.13 TFLOPS` | `1.36 – 1.58×` |
+| Dual-Silicon (`GPU + Dual-AMX` concurrent) | `7.72 TFLOPS` | `2.38×` |
+| **Tri-Silicon (`GPU + Dual-AMX + Direct ANE` peak / real block)** | **`11.31 TFLOPS`** / **`9.00 TFLOPS` real block** | **`3.49×` Apple MPS** |
+| **Tri-Silicon Exact Dense FlashAttn-2 (`S = 9,408`, 56 heads)** | `1,890 → 746 ms/blk` (**`37.3 s/step`**, `G=35.4/A=35.8/N=36.4 s`) | **`2.53×`** (0% quality loss) |
+| **Co-Executed `SVG-EAR` Sparse FlashAttn (`S = 9,408`, 25%)** | `1,144 → ~380 ms/blk` (**`19.4–20.6 s/step`**, `140.8 tok/s`) | **`~5×` vs GPU dense** (`cos = 0.9951`) |
+| **Bare-Metal Tri-Silicon 36L ViT VisualVAE (`h3_vae_dec`, 124f)** | `130.8 s → 64.7 s` (`G=35.1/A=35.7/N=32.1 s`, `Attn=16.4 s`) | **`2.02×`** (`56.74 dB` PSNR) |
+
+### 3. End-to-End Real-Weight Pipeline Timings (M1 Pro 16 GB)
+
+| Stage / Workload | Real-Weight Measured Time | Peak RSS | Notes |
+|---|---:|---:|---|
+| **Stage K** — Keyframe VAE Encode (`encoder_fp32.safetensors`) | `12.1 s` (1 img) / `17.3 s` (2 imgs) | `< 1.0 GiB` | Bit-exact (`0.00e+00`) vs FP32 shards |
+| **Stage 0.5** — Qwen3-VL Vision Tower (`3× DeepStack + 3D mRoPE`) | `11.3 s` (1 img) / `12.5 s` (2 imgs) | `~1.2 GiB` | `240` / `480` exact visual tokens |
+| **Stage 1** — 50L Qwen3-VL-32B Conditioner (`h3_qwen3_enc`, FP32 res) | `4.67 s` (103 tok) / `13.1 s` (544 vis+txt) | **`0.54 – 0.66 GiB`** | `22–41 tok/s`, lazy `pread()` vocab |
+| **Stage 2** — W4 4-Step Exact Dense (`640×384`, 124f / 5.17 s) | **`335.9 s` (`5.60 min`)** (`83.1 s` steady step) | **`3.00 GiB`** | `Attn=37.3 s (G/A/N)`, `Lin=37.6 s`, `DMA=0 ms` |
+| **Stage 2** — W4 4-Step + `SVG-EAR 25%` Steps 3–4 (`640×384`, 124f) | **`310.1 s` (`5.17 min`)** (`66.8 s` EAR step) | **`3.03 GiB`** | Steps 1–2 dense, Steps 3–4 `SVG-EAR 25%` |
+| **Stage 3A** — Bare-Metal Tri-Silicon 36L VisualVAE (`h3_vae_dec`) | **`64.7 s`** (`124f` `640×384`) | **`2.90 GiB`** | Streams `decoder_fp16.safetensors` directly |
+| **Stage 3B** — BigVGAN Stereo AudioVAE (`32 kHz` stereo) | **`0.0 s` critical path** (`17 s` on E-cores) | `< 0.8 GiB` | 100% overlapped with Stage 3A |
+| **Stage 4** — Folded `SPAN2x` Broadcast VSR (`→ 1080p`) + 10-Bit Master | **`15.0 s`** (`39f`) / `~45 s` (`124f`) + `< 1 s` mux | `< 1.0 GiB` | Hardware 10-bit HEVC Main10 / ProRes 422 HQ |
+| **Full End-to-End 5.17 s Clip (`640×384`, 4-Step W4, Exact Dense)** | **`408.9 s` (`6.81 min`)** | **`3.00 GiB`** | Complete prompt → playable MP4 (`79.1 s/s`) |
+| **Full End-to-End 5.17 s Clip (`640×384`, 4-Step W4, `SVG-EAR 25%`)** | **`384.4 s` (`6.41 min`)** | **`3.03 GiB`** | Complete prompt → playable MP4 (`74.4 s/s`) |
+
+### 4. Verified Numerical Fidelity
+
+| Check | Measured Accuracy | Status |
+|---|---|---|
+| Single Transformer Block vs. Independent FP64 Reference (`S = 128`) | `rel_l2 = 5.07e-5`, `max_err = 1.34e-4` | **PASS** |
+| Native W8 Symmetric INT8 Kernels vs. FP64 Reference | Dequant `0.00e+00`, GEMM `rel_l2 = 2.09e-4` | **PASS** |
+| Tri-Silicon (`GPU+AMX+ANE`) vs. Dual-Silicon (`50.9M` scalars) | `rel_l2 = 2.24e-3`, `NaN/Inf = 0` | **PASS** |
+| Real 50-Layer DiT Tri-Silicon ANE Attn vs. Dual-Silicon Attn (`S = 9,408`) | Video **`cos = 0.999925`**, Audio **`cos = 0.999849`** | **PASS** |
+| Bare-Metal `h3_vae_dec` vs. PyTorch FP16 MPS Reference (`640×384`) | Clip FP32 **`cos = 0.999984`**, 39f RGB **`56.74 dB` PSNR** (`99.84% ≤ 1/255`) | **PASS** |
+| GPU vs. Dual-AMX Co-Exec `SVG-EAR` FlashAttn-2 + High-Cube Scout (`K=160/347`) | `rel_l2 = 1.11e-3`, `322.3×` tighter MSE vs hard-drop | **PASS** |
+| Real-Weight 124f `SVG-EAR 25%` (Steps 1–2 Dense, 3–4 EAR) vs. 100% Dense | Video **`cos = 0.9951`**, Audio **`cos = 0.9986`** (`25.2 dB`) | **PASS** |
+| Chebyshev-SVD AdaLN Basis (`r = 16`, continuous $\forall t \in [0,1]$) | `SVD trunc_err = 3.28e-7`, `2.59 ms / block` | **PASS** |
+| Pre-Folded `SPAN2x` VSR & Stripped `encoder_fp32.safetensors` vs. Reference | **`0.00e+00`** (bit-exact FP32) | **PASS** |
+
+### 5. Key Bare-Metal & Mathematical Techniques
+
+1. **Async Double-Buffered Tri-Silicon Linear Pipeline (`src/h3_block.mm`, `src/ane_worker.mm`, `src/amx_worker.c`):** Persistent `USER_INTERACTIVE` spin+condvar P-core AMX and ANE worker pools eliminate ~160k per-clip `pthread_create` calls. Ping-pong `IOSurface` request pairs (`ioIn[2]/ioOut[2]`), fused tri-layout dequant (`h3_w4_dequant_slab_tri` / `h3_w8_dequant_slab_tri`), coalesced `32×32` TG-tiled `IOSurface` transposes, continuous 12-slab QKV streams, and widened `4×3584` SwiGLU column slabs overlap `GEMM(cur) + UnpackY(prev) + Dequant(next)` in a single Metal command buffer per slab.
+2. **Tri-Silicon Exact Dense & `SVG-EAR` Sparse FlashAttention-2 (`src/kernels/h3_nope32_flash_attn.metal`, `src/amx_worker.c`, `src/ane_worker.mm`):** Runs 11 KB-TG zero-copy Apple7 GPU kernels (`exp2` SFU + `-1e20f` sentinel), L2-resident 8-thread Dual-AMX FlashAttention-2 (NEON `8×8` FP16 block transposes, sequential `V_pack`, `BK = 128` double-K `P@V` accumulation), and Direct ANE dynamic MIL FlashAttention-2 (folding padding masks & video-only `--prompt-gain` into 2 extra Q/K dot-product coordinates with `(16·softmax)@(V/16)` FTZ/overflow-proof scaling) concurrently with live 3-way online head balancing.
+3. **Bare-Metal Tri-Silicon 36-Layer ViT VisualVAE + Overlapped AudioVAE (`src/h3_vae_dec.mm`, `src/kernels/h3_vae_vit.metal`):** Streams `models/vae/decoder_fp16.safetensors` directly with batched spatial/temporal tiles across GPU + Dual-AMX + Direct ANE (`2048×2048` linears + Tri-Silicon `D=64` FlashAttention-2 with register-resident GPU `o_acc[8]`, `BK=128` AMX, and Direct ANE heads, plus GCD-parallelized tile stitching) while executing CPU BigVGAN AudioVAE concurrently on E-cores.
+4. **Full BF16→FP16 Overflow Protection:** FP32 residual streams with single-pass prescaled overflow-proof RMSNorm, register-cached per-token power-of-two BFP (`2^{-e_i}`) SwiGLU (0 ULP mantissa loss), and folded `2^{-6} → ×64` scaling in FlashAttention/`to_out` (raising `to_out`'s FP16 ceiling 64× to `4.19M` at zero extra FLOPs).
+5. **Chebyshev-SVD AdaLN Manifold Collapse & Zero-Stall QD8 NVMe Ring:** Compresses 13.01B AdaLN weights (`26.02 GB → 92.3 MB` INT8) and streams `.h3m1` / `.h3enc` layers over concurrent 8-way striped `MTLIOCommandQueue` with `0 ms` steady-state stall.
+6. **Hardware Verification & Parity Suites:**
+   ```bash
+   make run-m1    # Silicon gate, W4 simd_shuffle LUT, Dual-AMX, QD8 NVMe ring
+   make run-m2    # Chebyshev-SVD AdaLN, FP64 block parity, Tri-Si Dense/SVG-EAR & W8 parity
+   make run-ane   # Direct ANE dynamic MIL matmul + exact dense attention spike & Tri-Silicon bench
+   ```
+   Layout, rotary positions, row packing, and noise mixing for `fl2va` keyframes are checked against diffusers by `tools/parity/check_keyframe_layout.py` (fitting and encoding live in `tools/h3_keyframes.py`).

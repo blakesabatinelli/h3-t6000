@@ -273,6 +273,116 @@ int main(int argc, const char **argv) {
         }
 
         h3_ane_destroy(bestKern);
+
+        // ====================================================================
+        // PART 4: DIRECT ANE EXACT DENSE FLASHATTENTION-2 SPIKE (DiT + VAE!)
+        //   Tests exact padding mask (validS < S_pad) + prompt logit gain + realistic peaked Q/K/V!
+        // ====================================================================
+        printf("\n[4/4] DIRECT ANE EXACT DENSE FLASHATTENTION-2 SPIKE (Mask + PromptGain + Peaked QKV)\n");
+        {
+            typedef struct { uint32_t D; uint32_t S; uint32_t validS; uint32_t bq; uint32_t kvc; const char *label; } AttnCfg;
+            AttnCfg acfgs[] = {
+                { 128u, 9472u, 9412u, 1184u, 1u, "DiT S=9412/9472 BQ=1184 kvc=1" },
+                { 128u, 9472u, 9412u, 2368u, 1u, "DiT S=9412/9472 BQ=2368 kvc=1" },
+                { 64u,  1824u, 1797u, 1824u, 1u, "VAE S=1797/1824 BQ=1824 kvc=1" },
+                { 64u,  1824u, 1797u, 608u,  1u, "VAE S=1797/1824 BQ=608  kvc=1" },
+            };
+            const int nac = (int)(sizeof(acfgs) / sizeof(acfgs[0]));
+            for (int ci = 0; ci < nac; ++ci) {
+                AttnCfg c = acfgs[ci];
+                float inv_sd = 1.0f / sqrtf((float)c.D);
+                float out_sc = (c.D == 128u) ? (1.0f / 64.0f) : 1.0f;
+                float p_gain = (c.D == 128u) ? 0.25f : 0.0f;
+                uint32_t pk0 = (c.D == 128u) ? 9288u : 0u;
+                uint32_t pk1 = (c.D == 128u) ? 9400u : 0u;
+                uint32_t pqe = (c.D == 128u) ? 8880u : 0u;
+
+                double tc0 = h3_now_sec();
+                H3AneKernel *ak = h3_ane_compile_dyn_attn_ex(c.D, c.S, c.bq, c.kvc, 0, inv_sd, out_sc);
+                double cmp_ms = (h3_now_sec() - tc0) * 1e3;
+                if (!ak) {
+                    printf("  %-32s : COMPILE FAILED\n", c.label);
+                    continue;
+                }
+                const uint32_t H = 2u;
+                __fp16 *Q = (__fp16 *)h3_alloc_aligned(64, (size_t)H * c.validS * c.D * 2u);
+                __fp16 *K = (__fp16 *)h3_alloc_aligned(64, (size_t)H * c.validS * c.D * 2u);
+                __fp16 *V = (__fp16 *)h3_alloc_aligned(64, (size_t)H * c.validS * c.D * 2u);
+                __fp16 *O = (__fp16 *)h3_alloc_aligned(64, (size_t)c.validS * H * c.D * 2u);
+
+                // Realistic peaked cluster Q/K/V (simulating real DiT/VAE attention distributions!)
+                uint64_t rng = 0xAA112233ULL + (uint64_t)ci;
+                for (uint32_t h = 0; h < H; ++h) {
+                    for (uint32_t s = 0; s < c.validS; ++s) {
+                        uint32_t grp = s / 64u;
+                        uint64_t grng = 0x10000ULL * (h + 1u) + grp * 7919ULL;
+                        for (uint32_t d = 0; d < c.D; ++d) {
+                            float base = h3_rand_uniform(&grng, -1.2f, 1.2f);
+                            Q[((size_t)h * c.validS + s) * c.D + d] = (__fp16)(base + h3_rand_uniform(&rng, -0.3f, 0.3f));
+                            K[((size_t)h * c.validS + s) * c.D + d] = (__fp16)(base + h3_rand_uniform(&rng, -0.3f, 0.3f));
+                            V[((size_t)h * c.validS + s) * c.D + d] = (__fp16)(h3_rand_uniform(&rng, -4.0f, 4.0f));
+                        }
+                    }
+                }
+
+                int rc = h3_ane_run_attn_heads(ak, Q, K, V, O, c.validS, H, 0u, H, pk0, pk1, pqe, p_gain);
+                if (rc != 0) {
+                    printf("  %-32s : EVAL FAILED\n", c.label);
+                    free(Q); free(K); free(V); free(O); h3_ane_destroy(ak);
+                    continue;
+                }
+
+                // Verify exact FP64 reference across video + audio/text query rows!
+                double sq_e = 0.0, sq_r = 0.0;
+                double *sc_tmp = (double *)malloc(c.validS * sizeof(double));
+                uint32_t test_qs[8] = { 0u, 17u, 1200u, c.validS / 2u, c.validS - 300u, c.validS - 50u, c.validS - 2u, c.validS - 1u };
+                for (int ti = 0; ti < 8; ++ti) {
+                    uint32_t q = test_qs[ti];
+                    uint32_t h = (uint32_t)(ti & 1);
+                    const __fp16 *qh = Q + ((size_t)h * c.validS + q) * c.D;
+                    double smax = -1e30, ssum = 0.0;
+                    for (uint32_t k = 0; k < c.validS; ++k) {
+                        const __fp16 *kh = K + ((size_t)h * c.validS + k) * c.D;
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < c.D; ++d) dot += (double)(float)qh[d] * (double)(float)kh[d];
+                        double sc = dot * (double)inv_sd;
+                        if (p_gain != 0.0f && q < pqe && k >= pk0 && k < pk1) sc += (double)p_gain;
+                        sc_tmp[k] = sc;
+                        if (sc > smax) smax = sc;
+                    }
+                    for (uint32_t k = 0; k < c.validS; ++k) { sc_tmp[k] = exp(sc_tmp[k] - smax); ssum += sc_tmp[k]; }
+                    for (uint32_t d = 0; d < c.D; ++d) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0; k < c.validS; ++k)
+                            acc += (sc_tmp[k] / ssum) * (double)(float)V[((size_t)h * c.validS + k) * c.D + d];
+                        double ref = acc * (double)out_sc;
+                        double got = (double)(float)O[((size_t)q * H + h) * c.D + d];
+                        sq_e += (got - ref) * (got - ref);
+                        sq_r += ref * ref;
+                    }
+                }
+                free(sc_tmp);
+
+                // Benchmark pack+eval+unpack vs pure eval!
+                double ts[5], te[5];
+                for (int it = 0; it < 5; ++it) {
+                    double t0 = h3_now_sec();
+                    h3_ane_run_attn_heads(ak, Q, K, V, O, c.validS, H, 0u, H, pk0, pk1, pqe, p_gain);
+                    ts[it] = (h3_now_sec() - t0) / (double)H;
+                    double e0 = h3_now_sec();
+                    h3_ane_eval_slot(ak, 0);
+                    te[it] = h3_now_sec() - e0;
+                }
+                double med = median_of(ts, 5);
+                double mede = median_of(te, 5);
+                double flops = 4.0 * (double)c.validS * (double)c.validS * (double)c.D;
+                printf("  %-32s : %6.2f ms/head (eval=%5.2f ms, %5.2f TFLOPS, cmp %4.0fms) | rel_l2=%.2e\n",
+                       c.label, med * 1e3, mede * 1e3, (flops / 1e12) / med, cmp_ms, sqrt(sq_e / (sq_r + 1e-18)));
+                free(Q); free(K); free(V); free(O);
+                h3_ane_destroy(ak);
+            }
+        }
+
         printf("\n========================================================================\n");
         printf(" Milestone 4 ANE Spike Complete.\n");
         printf("========================================================================\n");

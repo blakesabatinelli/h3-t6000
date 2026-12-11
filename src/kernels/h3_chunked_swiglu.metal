@@ -91,36 +91,48 @@ kernel void h3_fused_norm_adaln_dual_layout(
     const device half  *shift_row = adaln_shift + tag * D;
     device float       *res_dst   = residual_out + row * D;
 
-    // Pass 1: Update FP32 residual stream + compute max_abs for overflow-proof RMS!
+    // Pass 1: Update FP32 residual stream + compute prescaled sum((x * 1e-6)^2) in ONE DRAM pass!
+    //   Prescaling by 1e-6 handles |x| up to 2.5e23 without FP32 sq overflow & down to 1e-13 without underflow!
+    //   Only falls back to exact amax rescaling if tiny/extreme (virtually never).
+    constexpr float PRESCALE = 1e-6f;
+    float local_sq = 0.0f;
     float local_amax = 0.0f;
     for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
         uint c = (blk << 5u) + lane;
         float x = res_row[c] + float(gate_row[c]) * (float(prev_row[c]) * p.sub_scale);
         res_dst[c] = x;
+        float xs = x * PRESCALE;
+        local_sq += xs * xs;
         local_amax = max(local_amax, abs(x));
     }
+    float sg_sq = simd_sum(local_sq);
     float sg_am = simd_max(local_amax);
     threadgroup float tg_buf[4];
-    if (lane == 0u) tg_buf[sgid] = sg_am;
+    threadgroup float tg_am[4];
+    if (lane == 0u) { tg_buf[sgid] = sg_sq; tg_am[sgid] = sg_am; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float amax = max(max(tg_buf[0], tg_buf[1]), max(tg_buf[2], tg_buf[3]));
-    float inv_am = (amax > 1e-12f) ? (1.0f / amax) : 1.0f;
+    float amax = max(max(tg_am[0], tg_am[1]), max(tg_am[2], tg_am[3]));
+    float sum_sq_pre = tg_buf[0] + tg_buf[1] + tg_buf[2] + tg_buf[3];
 
-    // Overflow-proof RMS: compute sum((x / amax)^2) so even x ~ 1e10 never overflows x*x!
-    float local_sq = 0.0f;
-    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
-        uint c = (blk << 5u) + lane;
-        float xs = res_dst[c] * inv_am;
-        local_sq += xs * xs;
+    float inv_rms;
+    if (amax > 1e-6f && amax < 1e20f && isfinite(sum_sq_pre) && sum_sq_pre > 0.0f) {
+        inv_rms = PRESCALE * rsqrt((sum_sq_pre / float(D)) + p.eps * (PRESCALE * PRESCALE));
+    } else if (amax > 1e-12f) {
+        float inv_am = 1.0f / amax;
+        float fb_sq = 0.0f;
+        for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+            uint c = (blk << 5u) + lane;
+            float xs = res_dst[c] * inv_am;
+            fb_sq += xs * xs;
+        }
+        float fb_sg = simd_sum(fb_sq);
+        if (lane == 0u) tg_buf[sgid] = fb_sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean_sq_scaled = (tg_buf[0] + tg_buf[1] + tg_buf[2] + tg_buf[3]) / float(D);
+        inv_rms = inv_am * rsqrt(mean_sq_scaled + p.eps * inv_am * inv_am);
+    } else {
+        inv_rms = rsqrt(p.eps);
     }
-    float sg_sq = simd_sum(local_sq);
-    if (lane == 0u) tg_buf[sgid] = sg_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float mean_sq_scaled = (tg_buf[0] + tg_buf[1] + tg_buf[2] + tg_buf[3]) / float(D);
-    float inv_rms = (amax > 1e-12f)
-                  ? (inv_am * rsqrt(mean_sq_scaled + p.eps * inv_am * inv_am))
-                  : rsqrt(p.eps);
 
     constexpr float INV_SQRT32 = 0.17677669529663687f;
 
@@ -205,19 +217,25 @@ kernel void h3_swiglu_dual_layout_bfp(
     const uint row = tgid;
     if (row >= p.chunk_tokens) return;
 
-    const uint D = p.ffn_dim; // 1792 = 56 * 32
+    const uint D = p.ffn_dim; // 1792 (14/thr) or 3584 (28/thr)
     const device half *gr = gate_buf + row * D;
     const device half *ur = up_buf   + row * D;
 
-    // Pass 1: Compute per-row amax of silu(g)*u across all 1792 columns (overflow-proof under -ffast-math!)
+    // Single-pass: compute silu(g)*u ONCE, cache in thread registers (<=28 floats/thr), find amax!
+    // Eliminates the entire 2nd DRAM read of gate+up AND the 2nd exp(-g) pass!
+    float s_cache[28];
     float local_amax = 0.0f;
+    uint idx_c = 0u;
     for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
         uint c = (blk << 5u) + lane;
         float g = float(gr[c]);
         float u = float(ur[c]);
         float sig = (g < -40.0f) ? 0.0f : ((g > 40.0f) ? 1.0f : (1.0f / (1.0f + exp(-g))));
         float s = (g * sig) * u;
-        if (isfinite(s)) local_amax = max(local_amax, abs(s));
+        if (!isfinite(s)) s = 0.0f;
+        if (idx_c < 28u) s_cache[idx_c] = s;
+        idx_c++;
+        local_amax = max(local_amax, abs(s));
     }
     float sg_am = simd_max(local_amax);
     threadgroup float tg_am[4];
@@ -225,9 +243,6 @@ kernel void h3_swiglu_dual_layout_bfp(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float amax = max(max(tg_am[0], tg_am[1]), max(tg_am[2], tg_am[3]));
 
-    // Exact power-of-two exponent placing peak in [2.0, 4.0):
-    //   - 32,000x above FP16 min-normal (6.1e-5) -> zero quiet-audio subnormals!
-    //   - 8x extra headroom below 65,504 for K=1792 ff_down on GPU/AMX/ANE FP16!
     int e = (amax > 1e-6f) ? int(floor(log2(amax * 0.5f))) : -12;
     e = clamp(e, -12, 24);
     if (sgid == 0u && lane == 0u) row_exp[row] = int8_t(e);
@@ -238,13 +253,20 @@ kernel void h3_swiglu_dual_layout_bfp(
     const uint amx_base = (amx_row >> 5u) * D * 32u + (amx_row & 31u);
     device half *gpu_dst = out_row + row * D;
 
-    // Pass 2: Exact exponent shift (0 ULP mantissa loss) -> Dual GPU/AMX layout!
+    // Pass 2 purely from registers (0 DRAM reads, 0 exp() calls!) -> Dual GPU/AMX layout!
+    idx_c = 0u;
     for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
         uint c = (blk << 5u) + lane;
-        float g = float(gr[c]);
-        float u = float(ur[c]);
-        float sig = (g < -40.0f) ? 0.0f : ((g > 40.0f) ? 1.0f : (1.0f / (1.0f + exp(-g))));
-        float s = ((g * sig) * u) * inv_pow2;
+        float s;
+        if (idx_c < 28u) {
+            s = s_cache[idx_c] * inv_pow2;
+        } else {
+            float g = float(gr[c]);
+            float u = float(ur[c]);
+            float sig = (g < -40.0f) ? 0.0f : ((g > 40.0f) ? 1.0f : (1.0f / (1.0f + exp(-g))));
+            s = ((g * sig) * u) * inv_pow2;
+        }
+        idx_c++;
         half h = half(isfinite(s) ? clamp(s, -65000.0f, 65000.0f) : 0.0f);
         if (is_gpu) {
             gpu_dst[c] = h;

@@ -15,6 +15,7 @@ BIN_M2    = $(BUILD_DIR)/h3_m2_block_test
 BIN_ANE   = $(BUILD_DIR)/h3_ane_spike
 BIN_H3    = $(BUILD_DIR)/h3_t6000
 BIN_ENC   = $(BUILD_DIR)/h3_qwen3_enc
+BIN_VAE   = $(BUILD_DIR)/h3_vae_dec
 MLIB      = $(BUILD_DIR)/h3_kernels.metallib
 
 METAL_SRCS = \
@@ -24,13 +25,14 @@ METAL_SRCS = \
 	src/kernels/h3_nope32_flash_attn.metal \
 	src/kernels/h3_chunked_swiglu.metal \
 	src/kernels/h3_ane_bridge.metal \
-	src/kernels/qwen3_gqa.metal
+	src/kernels/qwen3_gqa.metal \
+	src/kernels/h3_vae_vit.metal
 
 AIR_OBJS = $(patsubst src/kernels/%.metal,$(BUILD_DIR)/%.air,$(METAL_SRCS))
 
 .PHONY: all clean run run-m1 run-m2 run-ane
 
-all: $(BIN_M1) $(BIN_M2) $(BIN_ANE) $(BIN_H3) $(BIN_ENC) $(MLIB)
+all: $(BIN_M1) $(BIN_M2) $(BIN_ANE) $(BIN_H3) $(BIN_ENC) $(BIN_VAE) $(MLIB)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -77,6 +79,9 @@ $(BUILD_DIR)/h3_runner.o: src/h3_runner.mm src/h3m1_format.h src/dit_scheduler.h
 $(BUILD_DIR)/qwen3vl_stream.o: src/qwen3vl_stream.mm src/h3enc_format.h src/h3m1_format.h src/h3_common.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/h3_vae_dec.o: src/h3_vae_dec.mm src/amx_worker.h src/ane_worker.h src/h3_common.h | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
 $(BIN_M1): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/io_ring.o $(BUILD_DIR)/ane_probe.o $(BUILD_DIR)/main_m1.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
@@ -90,6 +95,9 @@ $(BIN_H3): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/adaln_cheb.o $(BUILD_DIR)/ane_
 	$(CXX) $^ $(LDFLAGS) -o $@
 
 $(BIN_ENC): $(BUILD_DIR)/qwen3vl_stream.o
+	$(CXX) $^ $(LDFLAGS) -o $@
+
+$(BIN_VAE): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/h3_vae_dec.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
 run: run-m2

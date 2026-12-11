@@ -373,6 +373,153 @@ kernel void h3_w8_dequant_slab_dual(
 }
 
 // ============================================================================
+// Kernel 2G: Tri-Layout W4 -> FP16 Slab Unpacker (GPU + AMX + ANE IOSurface!)
+//   Eliminates the separate h3_ane_pack_w DRAM read/write pass (~110 GB/step!)
+// ============================================================================
+struct TriDequantDims {
+    uint M;
+    uint N;
+    uint K;
+    uint num_k_tiles;
+    uint kt_offset;
+    uint total_k_tiles;
+    uint ane_ic_chunk;
+    uint ane_k_chunks;
+    uint ane_oc;
+    uint ane_seq;
+};
+
+kernel void h3_w4_dequant_slab_tri(
+    device const uint32_t    *B_w4     [[buffer(0)]],
+    device const half        *B_scales [[buffer(1)]],
+    constant half            *codebook [[buffer(2)]],
+    device half              *B_gpu    [[buffer(3)]], // [K, N_slab] row-major
+    device half              *B_amx    [[buffer(4)]], // [N_slab/64, K, 64] AMX panels
+    device half              *ane_ioIn [[buffer(5)]], // [ic_chunk, k_chunks * (seq + oc)] ANE IOSurface
+    constant TriDequantDims  &d        [[buffer(6)]],
+    uint2 tgid                         [[threadgroup_position_in_grid]],
+    uint  lane                         [[thread_index_in_simdgroup]])
+{
+    const uint n_tile = tgid.x;
+    const uint kt     = tgid.y;
+    if (n_tile * 32u >= d.N || kt >= d.num_k_tiles) return;
+
+    const half my_cb = (lane < 16u) ? codebook[lane] : half(0.0h);
+    const uint stride_kt = (d.total_k_tiles > 0u) ? d.total_k_tiles : d.num_k_tiles;
+    const uint tile_idx  = n_tile * stride_kt + (d.kt_offset + kt);
+    const half scale = B_scales[tile_idx * 32u + lane];
+    const device uint32_t *wp = B_w4 + tile_idx * 128u + lane;
+
+    const uint32_t w0 = wp[0u], w1 = wp[32u], w2 = wp[64u], w3 = wp[96u];
+    const uint k0 = kt * 32u;
+    const uint c0 = n_tile * 32u + lane;
+    const uint N  = d.N;
+    const uint K  = d.K;
+
+    const uint amx_nt   = n_tile >> 1u;
+    const uint amx_col  = ((n_tile & 1u) << 5u) + lane;
+    const uint amx_base = amx_nt * K * 64u + amx_col;
+
+    const uint ic       = d.ane_ic_chunk;
+    const uint chunk_sp = d.ane_seq + d.ane_oc;
+    const uint total_sp = d.ane_k_chunks * chunk_sp;
+    // Note: ane_ic_chunk is always a multiple of 32 (896, 1344, 1792), so all 32 K-rows share chunk c!
+    const uint ane_c    = k0 / ic;
+    const uint ane_ch0  = k0 - ane_c * ic;
+    const uint ane_base = ane_c * chunk_sp + d.ane_seq + c0;
+
+    #pragma unroll
+    for (uint b = 0; b < 8u; ++b) {
+        half v0 = simd_shuffle(my_cb, (w0 >> (b * 4u)) & 0xFu) * scale;
+        half v1 = simd_shuffle(my_cb, (w1 >> (b * 4u)) & 0xFu) * scale;
+        half v2 = simd_shuffle(my_cb, (w2 >> (b * 4u)) & 0xFu) * scale;
+        half v3 = simd_shuffle(my_cb, (w3 >> (b * 4u)) & 0xFu) * scale;
+
+        const uint r0 = k0 + b;
+        const uint r1 = k0 + 8u + b;
+        const uint r2 = k0 + 16u + b;
+        const uint r3 = k0 + 24u + b;
+
+        B_gpu[r0 * N + c0] = v0;
+        B_gpu[r1 * N + c0] = v1;
+        B_gpu[r2 * N + c0] = v2;
+        B_gpu[r3 * N + c0] = v3;
+
+        B_amx[amx_base + r0 * 64u] = v0;
+        B_amx[amx_base + r1 * 64u] = v1;
+        B_amx[amx_base + r2 * 64u] = v2;
+        B_amx[amx_base + r3 * 64u] = v3;
+
+        ane_ioIn[(ane_ch0 + b)        * total_sp + ane_base] = v0;
+        ane_ioIn[(ane_ch0 + 8u + b)   * total_sp + ane_base] = v1;
+        ane_ioIn[(ane_ch0 + 16u + b)  * total_sp + ane_base] = v2;
+        ane_ioIn[(ane_ch0 + 24u + b)  * total_sp + ane_base] = v3;
+    }
+}
+
+// ============================================================================
+// Kernel 2H: Tri-Layout W8 (Symmetric Group-32 INT8) -> GPU + AMX + ANE!
+// ============================================================================
+kernel void h3_w8_dequant_slab_tri(
+    device const uint32_t    *B_w8     [[buffer(0)]],
+    device const half        *B_scales [[buffer(1)]],
+    device half              *B_gpu    [[buffer(2)]],
+    device half              *B_amx    [[buffer(3)]],
+    device half              *ane_ioIn [[buffer(4)]],
+    constant TriDequantDims  &d        [[buffer(5)]],
+    uint2 tgid                         [[threadgroup_position_in_grid]],
+    uint  lane                         [[thread_index_in_simdgroup]])
+{
+    const uint n_tile = tgid.x;
+    const uint kt     = tgid.y;
+    if (n_tile * 32u >= d.N || kt >= d.num_k_tiles) return;
+
+    const uint stride_kt = (d.total_k_tiles > 0u) ? d.total_k_tiles : d.num_k_tiles;
+    const uint tile_idx  = n_tile * stride_kt + (d.kt_offset + kt);
+    const half scale     = B_scales[tile_idx * 32u + lane];
+    const device uint32_t *wp = B_w8 + tile_idx * 256u + lane;
+
+    const uint k0 = kt * 32u;
+    const uint c0 = n_tile * 32u + lane;
+    const uint N  = d.N;
+    const uint K  = d.K;
+
+    const uint amx_nt   = n_tile >> 1u;
+    const uint amx_col  = ((n_tile & 1u) << 5u) + lane;
+    const uint amx_base = amx_nt * K * 64u + amx_col;
+
+    const uint ic       = d.ane_ic_chunk;
+    const uint chunk_sp = d.ane_seq + d.ane_oc;
+    const uint total_sp = d.ane_k_chunks * chunk_sp;
+    const uint ane_c    = k0 / ic;
+    const uint ane_ch0  = k0 - ane_c * ic;
+    const uint ane_base = ane_c * chunk_sp + d.ane_seq + c0;
+
+    #pragma unroll
+    for (uint w = 0; w < 8u; ++w) {
+        char4 q = as_type<char4>(wp[w * 32u]);
+        half4 v = half4(q) * scale;
+        const uint kr  = k0 + w * 4u;
+        const uint ach = ane_ch0 + w * 4u;
+
+        B_gpu[(kr + 0u) * N + c0] = v.x;
+        B_gpu[(kr + 1u) * N + c0] = v.y;
+        B_gpu[(kr + 2u) * N + c0] = v.z;
+        B_gpu[(kr + 3u) * N + c0] = v.w;
+
+        B_amx[amx_base + (kr + 0u) * 64u] = v.x;
+        B_amx[amx_base + (kr + 1u) * 64u] = v.y;
+        B_amx[amx_base + (kr + 2u) * 64u] = v.z;
+        B_amx[amx_base + (kr + 3u) * 64u] = v.w;
+
+        ane_ioIn[(ach + 0u) * total_sp + ane_base] = v.x;
+        ane_ioIn[(ach + 1u) * total_sp + ane_base] = v.y;
+        ane_ioIn[(ach + 2u) * total_sp + ane_base] = v.z;
+        ane_ioIn[(ach + 3u) * total_sp + ane_base] = v.w;
+    }
+}
+
+// ============================================================================
 // Kernel 2F: Direct W8 (Symmetric Group-32 INT8) 32x32 MMA GEMM (for Refiner!)
 // ============================================================================
 kernel void h3_w8_gemm_32x32(
