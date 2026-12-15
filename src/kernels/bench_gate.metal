@@ -63,7 +63,7 @@ kernel void gemm_f16_acc32_32x32(
     for (uint i = 0; i < 4; ++i)
         for (uint j = 0; j < 4; ++j)
             simdgroup_store(acc[i][j], out_tile + (i * 8u) * 32u + (j * 8u), 32u);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint ldC = (d.ldC > 0u) ? d.ldC : N;
     device half *c_row = C + (row0 + lane) * ldC + col0;
@@ -173,7 +173,7 @@ kernel void gemm_f16_acc32_64x64_staged(
             simdgroup_store(acc[qi * 2u + 0u][qj * 2u + 1u], sg_out + 0u * 16u + 8u, 16u);
             simdgroup_store(acc[qi * 2u + 1u][qj * 2u + 0u], sg_out + 8u * 16u + 0u, 16u);
             simdgroup_store(acc[qi * 2u + 1u][qj * 2u + 1u], sg_out + 8u * 16u + 8u, 16u);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
             // 32 lanes write 16x16 = 256 elems -> 2 lanes/row, 8 elems (2x half4) per lane
             uint r = lane >> 1u;
@@ -189,6 +189,7 @@ kernel void gemm_f16_acc32_64x64_staged(
                 dst[0] = half4(src[0]);
                 dst[1] = half4(src[1]);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

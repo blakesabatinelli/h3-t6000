@@ -408,8 +408,9 @@ void h3_pyramid_downsample_2x2(const float *x_full, float *x_coarse,
     free(imgF); free(specF); free(tmpF); free(specC); free(imgC); free(tmpC);
 }
 
-void h3_pyramid_upsample_renoise(const float *x0_coarse, const float *eps_full, float *x_next_full,
-                                 uint32_t T, uint32_t H_p, uint32_t W_p, uint32_t C_patch, float sigma_next)
+void h3_pyramid_upsample_renoise_tapered(const float *x0_coarse, const float *eps_full, float *x_next_full,
+                                         uint32_t T, uint32_t H_p, uint32_t W_p, uint32_t C_patch,
+                                         float sigma_next, float taper)
 {
     const uint32_t Hc_p = (H_p + 1u) / 2u;
     const uint32_t Wc_p = (W_p + 1u) / 2u;
@@ -418,6 +419,8 @@ void h3_pyramid_upsample_renoise(const float *x0_coarse, const float *eps_full, 
     const uint32_t Hc = Hc_p * 2u, Wc = Wc_p * 2u;
     const float one_m_sig = 1.0f - sigma_next;
     const float amp_ratio = sqrtf((float)(Hf * Wf) / (float)(Hc * Wc));
+    if (!(taper > 0.0f)) taper = 0.0f;
+    if (taper > 1.0f) taper = 1.0f;
 
     float *CH_f = (float *)malloc((size_t)Hf * Hf * 4u);
     float *CW_f = (float *)malloc((size_t)Wf * Wf * 4u);
@@ -468,7 +471,14 @@ void h3_pyramid_upsample_renoise(const float *x0_coarse, const float *eps_full, 
                     float fj = (float)j / (float)Wf;
                     float e_val = specE[i * Wf + j];
                     if (i < Hc && j < Wc) {
-                        specO[i * Wf + j] = one_m_sig * (amp_ratio * specC[i * Wc + j]) + sigma_next * e_val;
+                        float tap = 1.0f;
+                        if (taper > 0.0f) {
+                            const float ui = ((float)i / (float)Hc - (1.0f - taper)) / taper;
+                            const float uj = ((float)j / (float)Wc - (1.0f - taper)) / taper;
+                            if (ui > 0.0f) tap *= 0.5f * (1.0f + cosf((float)M_PI * ui));
+                            if (uj > 0.0f) tap *= 0.5f * (1.0f + cosf((float)M_PI * uj));
+                        }
+                        specO[i * Wf + j] = one_m_sig * (amp_ratio * tap * specC[i * Wc + j]) + sigma_next * e_val;
                     } else {
                         float s_hf = 0.25f / (1.0f + 4.0f * (fi * fi + fj * fj));
                         float gain = sqrtf(one_m_sig * one_m_sig * s_hf + sigma_next * sigma_next);
@@ -493,6 +503,12 @@ void h3_pyramid_upsample_renoise(const float *x0_coarse, const float *eps_full, 
 
     free(CH_f); free(CW_f); free(CH_c); free(CW_c);
     free(imgC); free(specC); free(tmpC); free(imgE); free(specE); free(specO); free(imgO); free(tmpF);
+}
+
+void h3_pyramid_upsample_renoise(const float *x0_coarse, const float *eps_full, float *x_next_full,
+                                 uint32_t T, uint32_t H_p, uint32_t W_p, uint32_t C_patch, float sigma_next)
+{
+    h3_pyramid_upsample_renoise_tapered(x0_coarse, eps_full, x_next_full, T, H_p, W_p, C_patch, sigma_next, 0.0f);
 }
 
 // ============================================================================
@@ -579,12 +595,14 @@ void h3_taylor_advance_step(H3TaylorCache *tc, float sigma_cur) {
     tc->history_len++;
 }
 
-void h3_taylor_apply_video_extrap(const H3TaylorCache *tc, uint32_t stage_idx,
-                                  float sigma_cur, float *h_io, uint32_t num_video)
+void h3_taylor_apply_video_extrap_ex(const H3TaylorCache *tc, uint32_t stage_idx,
+                                     float u_cur, float damping,
+                                     const uint8_t *skip_mask,
+                                     float *h_io, uint32_t num_video)
 {
     float alpha = 0.0f;
-    if (tc->history_len >= 2 && fabsf(tc->sigma_prev1 - tc->sigma_prev2) > 1e-5f) {
-        alpha = (sigma_cur - tc->sigma_prev1) / (tc->sigma_prev1 - tc->sigma_prev2);
+    if (damping > 1e-6f && tc->history_len >= 2 && fabsf(tc->sigma_prev1 - tc->sigma_prev2) > 1e-5f) {
+        alpha = damping * (u_cur - tc->sigma_prev1) / (tc->sigma_prev1 - tc->sigma_prev2);
         if (alpha > 1.5f) alpha = 1.5f;
         if (alpha < -1.5f) alpha = -1.5f;
     }
@@ -595,6 +613,7 @@ void h3_taylor_apply_video_extrap(const H3TaylorCache *tc, uint32_t stage_idx,
     const float  *s2 = tc->res_prev2_sc[stage_idx];
 
     for (uint32_t r = 0; r < num_video; ++r) {
+        if (skip_mask && skip_mask[r]) continue; // active token: runs exact nonlinear layers!
         float *row = h_io + (size_t)r * H3_HIDDEN_SIZE;
         const int8_t *r1 = q1 + (size_t)r * H3_HIDDEN_SIZE;
         const int8_t *r2 = q2 + (size_t)r * H3_HIDDEN_SIZE;
@@ -609,4 +628,64 @@ void h3_taylor_apply_video_extrap(const H3TaylorCache *tc, uint32_t stage_idx,
             row[d] += delta;
         }
     }
+}
+
+void h3_taylor_apply_video_extrap(const H3TaylorCache *tc, uint32_t stage_idx,
+                                  float u_cur, float *h_io, uint32_t num_video)
+{
+    h3_taylor_apply_video_extrap_ex(tc, stage_idx, u_cur, 1.0f, NULL, h_io, num_video);
+}
+
+void h3_taylor_snapshot_b7(H3TaylorCache *tc, const float *h_after_b7, uint32_t num_video) {
+    const uint32_t stride = H3_HIDDEN_SIZE / 64u;
+    for (uint32_t r = 0; r < num_video; ++r) {
+        const float *row = h_after_b7 + (size_t)r * H3_HIDDEN_SIZE;
+        float *dst = tc->h8_prev + (size_t)r * 64u;
+        for (uint32_t j = 0; j < 64u; ++j) dst[j] = row[j * stride];
+    }
+}
+
+typedef struct { float score; uint32_t idx; } H3DriftPair;
+static int cmp_drift_desc(const void *a, const void *b) {
+    float sa = ((const H3DriftPair *)a)->score;
+    float sb = ((const H3DriftPair *)b)->score;
+    return (sb > sa) - (sb < sa);
+}
+static int cmp_u32_asc(const void *a, const void *b) {
+    uint32_t ia = *(const uint32_t *)a;
+    uint32_t ib = *(const uint32_t *)b;
+    return (ia > ib) - (ia < ib);
+}
+
+uint32_t h3_taylor_select_active_tokens(const H3TaylorCache *tc, const float *h_after_b7,
+                                        uint32_t num_video, uint32_t n_active,
+                                        uint32_t *out_indices, uint8_t *out_active_mask)
+{
+    memset(out_active_mask, 0, num_video);
+    if (n_active == 0u || num_video == 0u) return 0u;
+    if (n_active >= num_video) {
+        for (uint32_t r = 0; r < num_video; ++r) { out_indices[r] = r; out_active_mask[r] = 1u; }
+        return num_video;
+    }
+    H3DriftPair *pairs = (H3DriftPair *)malloc((size_t)num_video * sizeof(H3DriftPair));
+    const uint32_t stride = H3_HIDDEN_SIZE / 64u;
+    for (uint32_t r = 0; r < num_video; ++r) {
+        const float *row = h_after_b7 + (size_t)r * H3_HIDDEN_SIZE;
+        const float *prev = tc->h8_prev + (size_t)r * 64u;
+        float e = 0.0f;
+        for (uint32_t j = 0; j < 64u; ++j) {
+            float d = row[j * stride] - prev[j];
+            e += d * d;
+        }
+        pairs[r].score = e;
+        pairs[r].idx   = r;
+    }
+    qsort(pairs, num_video, sizeof(H3DriftPair), cmp_drift_desc);
+    for (uint32_t i = 0; i < n_active; ++i) {
+        out_indices[i] = pairs[i].idx;
+        out_active_mask[pairs[i].idx] = 1u;
+    }
+    qsort(out_indices, n_active, sizeof(uint32_t), cmp_u32_asc); // preserve 3D Morton locality!
+    free(pairs);
+    return n_active;
 }

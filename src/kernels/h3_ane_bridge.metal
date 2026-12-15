@@ -71,6 +71,36 @@ kernel void h3_ane_pack_x_dual(
     }
 }
 
+// Single-slot coalesced 32x32 bank-free tiled transpose (for 1-slab batches: zero wasted slot-1 writes!)
+kernel void h3_ane_pack_x_tiled(
+    device const half        *X_row [[buffer(0)]],
+    device half              *ioIn0 [[buffer(1)]],
+    constant AneBridgeParams &p     [[buffer(2)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint2 ltid                      [[thread_position_in_threadgroup]])
+{
+    const uint s0 = tgid.x * 32u;
+    const uint k0 = tgid.y * 32u;
+    const uint K  = p.ic_chunk * p.k_chunks;
+    if (s0 >= p.seq || k0 >= K) return;
+
+    threadgroup half tile[32][33];
+    for (uint rs = ltid.y; rs < 32u; rs += 8u) {
+        tile[rs][ltid.x] = X_row[(s0 + rs) * p.ld_mat + (k0 + ltid.x)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint c        = k0 / p.ic_chunk;
+    const uint ch0      = k0 - c * p.ic_chunk;
+    const uint chunk_sp = p.seq + p.oc;
+    const uint total_sp = p.k_chunks * chunk_sp;
+    const uint sp_col   = c * chunk_sp + s0 + ltid.x;
+
+    for (uint rk = ltid.y; rk < 32u; rk += 8u) {
+        ioIn0[(ch0 + rk) * total_sp + sp_col] = tile[ltid.x][rk];
+    }
+}
+
 kernel void h3_ane_pack_w(
     device const half        *W_row [[buffer(0)]], // [K, oc] row-major from _bufSlabGpu
     device half              *ioIn  [[buffer(1)]], // zero-copy wrapped ANE IOSurface!

@@ -16,7 +16,10 @@ BIN_ANE   = $(BUILD_DIR)/h3_ane_spike
 BIN_H3    = $(BUILD_DIR)/h3_t6000
 BIN_ENC   = $(BUILD_DIR)/h3_qwen3_enc
 BIN_VAE   = $(BUILD_DIR)/h3_vae_dec
+BIN_HOLO  = $(BUILD_DIR)/h3_holobit_bench
+BIN_QUAD  = $(BUILD_DIR)/h3_quadfabric_bench
 MLIB      = $(BUILD_DIR)/h3_kernels.metallib
+MLIB_HOLO = $(BUILD_DIR)/h3_holobit_metal.metallib
 
 METAL_SRCS = \
 	src/kernels/bench_gate.metal \
@@ -99,6 +102,21 @@ $(BIN_ENC): $(BUILD_DIR)/qwen3vl_stream.o
 
 $(BIN_VAE): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/h3_vae_dec.o
 	$(CXX) $^ $(LDFLAGS) -o $@
+
+$(MLIB_HOLO): $(BUILD_DIR)/h3_holobit_metal.air
+	$(METALLIB) $< -o $@
+
+$(BUILD_DIR)/main_holobit_metal.o: src/main_holobit_metal.mm | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/main_quadfabric_bench.o: src/main_quadfabric_bench.mm src/amx_worker.h | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(BIN_HOLO): $(BUILD_DIR)/main_holobit_metal.o $(MLIB_HOLO)
+	$(CXX) $(BUILD_DIR)/main_holobit_metal.o $(LDFLAGS) -o $@
+
+$(BIN_QUAD): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(MLIB_HOLO)
+	$(CXX) $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(LDFLAGS) -o $@
 
 run: run-m2
 

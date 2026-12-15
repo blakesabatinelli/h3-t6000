@@ -23,8 +23,19 @@ Measured end-to-end (prompt → finished playable stereo MP4) on a **16 GB Apple
 |---|---:|---:|---|
 | **Exact Quality (4-Step W4, 100% Dense)** | **6.8 min (`408.9 s`)** | **`79.1 s / sec`** | Bit-faithful exact attention on all 4 steps (down from `10.0 min`) |
 | **Fast High-Quality (4-Step W4 + `SVG-EAR 25%`)** | **6.4 min (`384.4 s`)** | **`74.4 s / sec`** | Steps 1–2 exact dense, Steps 3–4 error-aware sparse (`cos = 0.995+`) |
-| **Visual Decoding Alone (124 frames)** | **64.7 s** | **`12.5 s / sec`** | Custom Tri-Silicon decoder (`2.0×` faster than PyTorch MPS's `130.8 s`) |
+| **Visual Decoding Alone (124 frames)** | **60.1 s** | **`11.6 s / sec`** | Custom Tri-Silicon decoder with Zero-Transpose ANE (`2.18×` faster than PyTorch MPS's `130.8 s`, `61.6 dB` PSNR) |
 | **1080p Broadcast Upscale (`SPAN2x` + 10-bit HEVC)** | **+15 s (`39f`) / +45 s (`124f`)** | — | Hardware VideoToolbox encoding (`< 1 s` mux) |
+
+---
+
+## Going Beyond the Hardware Speed Limit (In Plain English)
+
+A 2021 Apple M1 Pro GPU has a published floating-point ceiling of **5.0 trillion decimal operations per second (TFLOPS)**. Normally, once hand-tuned code reaches ~4 TFLOPS on the GPU (~11 TFLOPS across the whole chip), physics says you've hit the wall. We found **three ways past that wall** on the exact same laptop:
+
+1. **Zero-Transpose Neural Engine (`+22%` faster ANE, live in `h3_t6000` & `h3_vae_dec`):** Previously, the Apple Neural Engine had to flip matrices sideways 5 times on every chunk just to match its memory layout. Computing `W^T @ X` directly in hardware deletes all 5 flips, jumping ANE speed from **5.11 → 6.25 TFLOPS** with **2.5× cleaner math**, **3.3× faster startup**, and pushing live Tri-Silicon FP16 throughput to **11.60 TFLOPS (`3.58×` Apple MPS)** and VisualVAE decoding down to **60.1 s** (`100.00%` of pixels within `1/255`).
+2. **Diag-Ghost Attention (`1.5×–1.9×` faster GPU attention, live in `h3_t6000`):** Standard FlashAttention pauses **294 times per head** to copy its running answer out to scratch memory, rescale it, and copy it back. Diag-Ghost keeps the answer permanently locked in GPU registers (`0` bytes of output scratch memory) and tricks the matrix-multiply unit into doing the rescaling for us via a tiny diagonal matrix. Each frame also checks its own neighborhood *first*, so it locks onto the strongest match on step 1 and safely skips chunks contributing less than `0.05%` (`cos = 0.999998`). Paired with 3-way ANE sparse attention (`G = 12`), a 50-layer dense step drops from **83.1 s → 73.7 s** and a sparse step drops from **66.8 s → 56.8 s** (**166.7 tok/s**).
+3. **HOLO-BIT & Base-3 Balanced-Ternary (`14.3–25.3 eff TFLOPS`, verified kernels in `src/kernels/h3_holobit_metal.metal`):** Hidden inside the same M1 Pro GPU is a 1-bit logic counter (`XOR + popcount`) running at **40.2 trillion bit-ops/sec — 8× faster than floating-point**. Splitting every matrix multiply into a tiny razor-sharp FP16 sketch (the main scene structure) plus a scrambled leftover texture multiplied in **base-3 Balanced Ternary (`{-4..+4}` — 9 exact levels packed into 1 popcount per plane)** shrinks GPU weights to **2–3 bits** so the entire chip's working set snaps inside the **24 MB on-die cache** instead of fighting over main RAM. Live whole-chip co-execution (`make build/h3_quadfabric_bench`) hits **14.3–14.4 eff TFLOPS (`4.46×` MPS)** on deep layers and **25.32 eff TFLOPS (`7.81×` MPS)** on early layers—at **20.2–35.6 dB** accuracy (matching or beating 4-bit weights).
+4. **Caught a Silent macOS Metal 4 Bug (live fix in `bench_gate.metal` & `h3_w4_orbit_mma.metal`):** On Metal 4 (`toolchain 32023`), `simdgroup_barrier` after `simdgroup_store` can silently zero scattered output elements (`rel_l2 = 5.2e-3`). Switching to `threadgroup_barrier` makes every FP16 GEMM **25× cleaner** (`2.08e-4`).
 
 ---
 
@@ -119,10 +130,11 @@ Every linear projection and exact dense attention pass executes across **GPU + D
 | Bare-metal `64×64` SLC-Swizzled Metal GPU GEMM | `4.00 TFLOPS` | `1.23×` |
 | Bare-metal 8-Thread `AMX_FMA16` K-Chunked (FP16→FP32) | `4.40 – 5.13 TFLOPS` | `1.36 – 1.58×` |
 | Dual-Silicon (`GPU + Dual-AMX` concurrent) | `7.72 TFLOPS` | `2.38×` |
-| **Tri-Silicon (`GPU + Dual-AMX + Direct ANE` peak / real block)** | **`11.31 TFLOPS`** / **`9.00 TFLOPS` real block** | **`3.49×` Apple MPS** |
-| **Tri-Silicon Exact Dense FlashAttn-2 (`S = 9,408`, 56 heads)** | `1,890 → 746 ms/blk` (**`37.3 s/step`**, `G=35.4/A=35.8/N=36.4 s`) | **`2.53×`** (0% quality loss) |
-| **Co-Executed `SVG-EAR` Sparse FlashAttn (`S = 9,408`, 25%)** | `1,144 → ~380 ms/blk` (**`19.4–20.6 s/step`**, `140.8 tok/s`) | **`~5×` vs GPU dense** (`cos = 0.9951`) |
-| **Bare-Metal Tri-Silicon 36L ViT VisualVAE (`h3_vae_dec`, 124f)** | `130.8 s → 64.7 s` (`G=35.1/A=35.7/N=32.1 s`, `Attn=16.4 s`) | **`2.02×`** (`56.74 dB` PSNR) |
+| **Tri-Silicon (`GPU + Dual-AMX + Direct ANE` FP16 peak)** | **`11.60 TFLOPS`** (`Zero-Transpose 6.25 TF ANE`) | **`3.58×` Apple MPS** |
+| **Whole-Chip Dual-Algebra (`GPU HOLO-BIT BT-4/HBPG-4 + Zero-XP ANE + AMX`)** | **`14.33 – 14.44 eff TFLOPS`** (all-layer) / **`25.32 eff TFLOPS`** (early-layer `BT-1`) | **`4.46× – 7.81×` Apple MPS** |
+| **Tri-Silicon `Diag-Ghost` Dense FlashAttn-2 (`S = 9,472`, 56 heads)** | `1,890 → 610.6 ms/blk` (**`~30.5 s/step`**, `128.6 tok/s`) | **`3.10×`** (`cos = 0.999998–1.000000`) |
+| **3-Way `Diag-Ghost` + `G=12` ANE `SVG-EAR` Sparse FlashAttn (`S = 9,472`, 25%)** | `1,144 → 239.2 ms/blk` (**`~12.0 s/step`**, **`56.8 s/step` total**, `166.7 tok/s`) | **`~7.9×` vs GPU dense** (`cos = 0.9951`) |
+| **Bare-Metal Tri-Silicon 36L ViT VisualVAE (`h3_vae_dec`, 124f)** | `130.8 s → 60.14 s` (`G=33.1/A=33.6/N=29.4 s`, `Attn=14.7 s`) | **`2.18×`** (`61.63 dB` PSNR, `100.00% ≤ 1/255`) |
 
 ### 3. End-to-End Real-Weight Pipeline Timings (M1 Pro 16 GB)
 

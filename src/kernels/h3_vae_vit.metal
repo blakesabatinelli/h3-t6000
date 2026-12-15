@@ -493,6 +493,35 @@ kernel void vae_scaled_res_add_bfp(
     *reinterpret_cast<device float4 *>(H + idx) = r + g * s;
 }
 
+// Kernel V6B: Fused Dual-Slab Scaled FP32 Residual Add (halves bufH DRAM traffic: 4->2 passes/layer!)
+kernel void vae_scaled_res_add2_bfp(
+    device float          *H        [[buffer(0)]],
+    device const half     *sub0     [[buffer(1)]],
+    device const half     *sub1     [[buffer(2)]],
+    device const half     *bias     [[buffer(3)]],
+    device const float    *scale_w  [[buffer(4)]],
+    device const int8_t   *exp0     [[buffer(5)]],
+    device const int8_t   *exp1     [[buffer(6)]],
+    constant VaeAddParams &p        [[buffer(7)]],
+    uint2 gid                       [[thread_position_in_grid]])
+{
+    const uint row = gid.y;
+    const uint col = gid.x * 4u;
+    if (row >= p.num_rows || col >= p.dim) return;
+
+    const float sc0 = ldexp(1.0f, int(exp0[row]));
+    const float sc1 = ldexp(1.0f, int(exp1[row]));
+    const uint idx = row * p.dim + col;
+    float4 r = *reinterpret_cast<const device float4 *>(H + idx);
+    float4 s = float4(*reinterpret_cast<const device half4 *>(sub0 + idx)) * sc0
+             + float4(*reinterpret_cast<const device half4 *>(sub1 + idx)) * sc1;
+    if (p.add_bias) {
+        s += float4(*reinterpret_cast<const device half4 *>(bias + col));
+    }
+    float4 g = *reinterpret_cast<const device float4 *>(scale_w + col);
+    *reinterpret_cast<device float4 *>(H + idx) = r + g * s;
+}
+
 struct VaeFinalNormParams {
     uint  num_rows;
     uint  dim;

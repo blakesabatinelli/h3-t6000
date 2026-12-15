@@ -219,7 +219,7 @@ kernel void h3_w4_orbit_gemm_64x64(
             simdgroup_store(acc[qi * 2u + 0u][qj * 2u + 1u], sg_out + 0u * 16u + 8u, 16u);
             simdgroup_store(acc[qi * 2u + 1u][qj * 2u + 0u], sg_out + 8u * 16u + 0u, 16u);
             simdgroup_store(acc[qi * 2u + 1u][qj * 2u + 1u], sg_out + 8u * 16u + 8u, 16u);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
             uint r = lane >> 1u;
             uint c = (lane & 1u) * 8u;
@@ -228,6 +228,7 @@ kernel void h3_w4_orbit_gemm_64x64(
             const threadgroup float4 *src = reinterpret_cast<const threadgroup float4 *>(sg_out + r * 16u + c);
             dst[0] = half4(src[0]);
             dst[1] = half4(src[1]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

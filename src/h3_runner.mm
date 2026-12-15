@@ -198,8 +198,8 @@ static void run_token_refiner(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLComma
         [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, T_text, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         struct { uint32_t seq_len, heads, cubes, topk; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
-                 uint32_t pk0, pk1, pqe; float pbl; } fp = {
-            T_text, H3_NUM_HEADS, 64u, 0u, 1.0f / sqrtf(128.0f), 0.0f, 0u, 0u, 1.0f / 64.0f, 0u, 0u, 0u, 0.0f
+                 uint32_t pk0, pk1, pqe; float pbl; uint32_t q_off; } fp = {
+            T_text, H3_NUM_HEADS, 64u, 0u, 1.0f / sqrtf(128.0f), 0.0f, 0u, 0u, 1.0f / 64.0f, 0u, 0u, 0u, 0.0f, 0u
         };
         [enc setComputePipelineState:psoAttn];
         [enc setBuffer:bQhm offset:0 atIndex:0]; [enc setBuffer:bKhm offset:0 atIndex:1];
@@ -270,9 +270,14 @@ static void print_usage(const char *prog) {
     printf("  --height <H> --width <W> --frames <F>  Canvas (multiple of 32) & frames (17n+5) [384x640, 124f]\n");
     printf("  --steps <N>              Denoising steps [default: 4; use 8 for v1.2_8step]\n");
     printf("  --shift-v <f> --shift-a <f>  Video/Audio flow shifts [6.0/3.0 for 4-step, 12.0/3.0 for 8-step]\n");
-    printf("  --mode A|B               A=Exact-Dense all steps, B=Pyramid+Taylor+Full128d-Sparse [default: A]\n");
-    printf("  --dense-attn             Force 100%% exact dense GPU+AMX FlashAttention-2 on all 50 layers\n");
-    printf("  --sparse-pct <N>         Override Full-128d Audio-Exact sparse percentage (0=auto)\n");
+    printf("  --mode A|B               A=Exact-Grid, B=Validated Stack (1 tapered coarse + SVG-EAR 25%% + reuse 8..31) [default: A]\n");
+    printf("  --dense-attn             Force 100%% exact dense Tri-Silicon FlashAttention-2 on all 50 layers\n");
+    printf("  --sparse-pct <N>         Override Tri-Silicon SVG-EAR sparse percentage (0=auto)\n");
+    printf("  --coarse-steps <0|1|2>   Override 2x2 spectral coarse steps before handoff (-1=auto: 0 in A, 1 in B)\n");
+    printf("  --coarse-taper <f>       Raised-cosine spectral handoff taper 0..1 [default: 1.0]\n");
+    printf("  --reuse-end <0|31|43>    Middle-layer reuse end block (8..N) on late steps (-1=auto: 0 in A, 31 in B)\n");
+    printf("  --active-pct <0..100>    Active-Set Token Flow: top-p%% drifting video tokens kept exact on reused layers [default: 0]\n");
+    printf("  --taylor-damping <f>     Canonical-u 1st-order Taylor damping on reused residuals (0=zero-order copy) [default: 0.0]\n");
     printf("  --seed <N>               Deterministic RNG seed [default: 42]\n");
     printf("  --no-ane                 Disable Direct ANE (GPU+AMX fallback)\n");
 }
@@ -308,7 +313,12 @@ int main(int argc, const char **argv) {
         const char *text_tags_path = NULL;
         float keyframe_t = 0.999f;
         int dense_attn = 0;
-        uint32_t sparse_pct = 0u; // 0 = exact dense in Mode A; Mode B defaults to 50% Full-128d Audio-Exact Sparse!
+        uint32_t sparse_pct = 0u; // 0 = exact dense in Mode A; Mode B defaults to 25% Tri-Silicon SVG-EAR Sparse!
+        int coarse_steps_opt = -1; // -1 = auto (0 in Mode A, 1 in Mode B)
+        float coarse_taper = 1.0f; // Raised-cosine spectral handoff taper (0..1)
+        int reuse_end_opt = -1;    // -1 = auto (0 in Mode A, 31 in Mode B); 0=off, 31=8..31, 43=8..43
+        uint32_t active_pct = 0u;  // 0..100% highest-drift video tokens kept exact on reused middle layers
+        float taylor_damping = 0.0f; // 0.0 = zero-order copy (cos=0.99+), 0.25..0.5 = damped canonical-u Taylor!
         for (int i = 3; i < argc; ++i) {
             if      (strcmp(argv[i], "--prompt-embeds") == 0 && i + 1 < argc) prompt_path = argv[++i];
             else if (strcmp(argv[i], "--out-video") == 0     && i + 1 < argc) out_vid     = argv[++i];
@@ -334,6 +344,11 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--mode") == 0          && i + 1 < argc) mode_b      = (argv[++i][0] == 'B' || argv[i][0] == 'b');
             else if (strcmp(argv[i], "--seed") == 0          && i + 1 < argc) seed        = (uint64_t)atoll(argv[++i]);
             else if (strcmp(argv[i], "--sparse-pct") == 0    && i + 1 < argc) sparse_pct  = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--coarse-steps") == 0  && i + 1 < argc) coarse_steps_opt = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--coarse-taper") == 0  && i + 1 < argc) coarse_taper = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--reuse-end") == 0     && i + 1 < argc) reuse_end_opt = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--active-pct") == 0    && i + 1 < argc) active_pct = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--taylor-damping") == 0 && i + 1 < argc) taylor_damping = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--dense-attn") == 0)                    dense_attn  = 1;
             else if (strcmp(argv[i], "--no-ane") == 0)                        use_ane     = NO;
             else if (strcmp(argv[i], "--no-ane-attn") == 0)                   use_ane_attn = NO;
@@ -467,13 +482,24 @@ int main(int argc, const char **argv) {
 
         const int adaptive_hires = (init_vid != NULL && bg_strength > 0.0f && bg_strength < denoise_strength);
 
+        // Resolve validated acceleration defaults:
+        //   Mode A: coarse_steps=0, reuse_end=0 (unless explicitly requested via CLI!)
+        //   Mode B: validated stack (1 tapered coarse step + SVG-EAR 25% + reuse 8..31)
+        uint32_t coarse_steps = (coarse_steps_opt >= 0) ? (uint32_t)coarse_steps_opt : (mode_b ? 1u : 0u);
+        if (coarse_steps > 2u) coarse_steps = 2u;
+        if (init_vid != NULL || steps < 4u) coarse_steps = 0u;
+        uint32_t reuse_end = (reuse_end_opt >= 0) ? (uint32_t)reuse_end_opt : (mode_b ? 31u : 0u);
+        if (reuse_end > 0u && reuse_end != 31u && reuse_end != 43u) reuse_end = (reuse_end >= 38u) ? 43u : 31u;
+        if (steps < 4u) reuse_end = 0u;
+        if (active_pct > 100u) active_pct = 100u;
+
         // fl2va keyframes: normalized VAE latents of the first and/or last frame, [K, 24, H_lat, W_lat] fp32
         uint32_t num_kf = 0u;
         uint8_t kf_is_last[H3_MAX_KEYFRAMES] = { 0u, 0u };
         float *kf_lat = NULL;
         if (kf_path) {
-            if (mode_b) {
-                fprintf(stderr, "FATAL: --keyframes requires Mode A\n");
+            if (coarse_steps > 0u) {
+                fprintf(stderr, "FATAL: --keyframes cannot be combined with coarse pyramid steps (pass --coarse-steps 0 or --mode A)\n");
                 return 1;
             }
             const size_t per_kf_bytes = (size_t)24u * H_lat * W_lat * sizeof(float);
@@ -588,10 +614,15 @@ int main(int argc, const char **argv) {
                width, height, num_frames, (double)num_frames / 24.0, T_lat, H_lat, W_lat, T_audio);
         printf("Packed Seq    : Full S=%u (%u video + %u audio + %u text) | Steps: %u (sv=%.1f sa=%.1f str=%.2f beta=%.2f gam=%.2f)\n",
                fullL.seq_len, fullL.num_video, N_audio, T_text, steps, shift_v, shift_a, t_start_fg, ode_beta, knot_gamma);
-        printf("Mode / Seed   : Mode %s%s%s | seed=%llu | pGain=%.2f nCorr=%.2f riflex=%s ear=%s | Init RSS=%.2f GiB\n\n",
-               mode_b ? "B (Pyramid+Taylor)" : "A (Exact-Grid)", init_vid ? " [HIRES]" : "",
+        printf("Mode / Seed   : Mode %s%s%s | seed=%llu | pGain=%.2f nCorr=%.2f riflex=%s ear=%s",
+               mode_b ? "B (Stack)" : "A (Exact-Grid)", init_vid ? " [HIRES]" : "",
                (engine.modSlots == 5u) ? " [PENTA-5SLOT]" : (adaptive_hires ? " [ADAPTIVE-4SLOT]" : ""),
-               (unsigned long long)seed, prompt_gain, noise_corr, riflex ? "ON" : "OFF", use_ear ? "SVG-EAR" : "DROP", current_phys_footprint_gib());
+               (unsigned long long)seed, prompt_gain, noise_corr, riflex ? "ON" : "OFF", use_ear ? "SVG-EAR" : "DROP");
+        if (coarse_steps > 0u || reuse_end > 0u) {
+            printf(" | coarse=%u(tap=%.1f) reuse=%u(act=%u%% td=%.2f)",
+                   coarse_steps, coarse_taper, reuse_end, active_pct, taylor_damping);
+        }
+        printf(" | Init RSS=%.2f GiB\n\n", current_phys_footprint_gib());
 
         // 6. Draw exact initial Gaussian noise (or load & re-noise Stage-1 latents for 2-Stage Hires Refine!)
         float *vid_eps_raster = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
@@ -750,7 +781,7 @@ int main(int argc, const char **argv) {
             free(ain);
         }
 
-        if (mode_b && steps >= 4u) {
+        if (coarse_steps > 0u && steps >= 4u) {
             h3_pyramid_downsample_2x2(vid_x_raster, vid_x_coarse, T_lat, H_patch, W_patch, H3_VIDEO_PATCH_DIM);
         }
 
@@ -761,11 +792,16 @@ int main(int argc, const char **argv) {
         id<MTLBuffer> bufCos = [dev newBufferWithLength:(size_t)fullL.seq_len * 96u * 4u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufSin = [dev newBufferWithLength:(size_t)fullL.seq_len * 96u * 4u options:MTLResourceStorageModeShared];
 
-        const uint32_t audioTextSeq = ((N_audio + T_text + 63u) / 64u) * 64u;
-        id<MTLBuffer> bufHAudio   = mode_b ? [dev newBufferWithLength:(size_t)audioTextSeq * H3_HIDDEN_SIZE * 4u options:MTLResourceStorageModeShared] : nil;
-        id<MTLBuffer> bufIdxAudio = mode_b ? [dev newBufferWithLength:audioTextSeq options:MTLResourceStorageModeShared] : nil;
-        id<MTLBuffer> bufCosAudio = mode_b ? [dev newBufferWithLength:(size_t)audioTextSeq * 96u * 4u options:MTLResourceStorageModeShared] : nil;
-        id<MTLBuffer> bufSinAudio = mode_b ? [dev newBufferWithLength:(size_t)audioTextSeq * 96u * 4u options:MTLResourceStorageModeShared] : nil;
+        uint32_t max_act_vid = 0u;
+        if (reuse_end > 0u && active_pct > 0u) {
+            max_act_vid = ((((fullL.num_video * active_pct) / 100u) + 63u) / 64u) * 64u;
+            if (max_act_vid > fullL.num_video) max_act_vid = fullL.num_video;
+        }
+        const uint32_t subMaxSeq = ((max_act_vid + N_audio + T_text + N_kf + 63u) / 64u) * 64u;
+        id<MTLBuffer> bufHAudio   = (reuse_end > 0u) ? [dev newBufferWithLength:(size_t)subMaxSeq * H3_HIDDEN_SIZE * 4u options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufIdxAudio = (reuse_end > 0u) ? [dev newBufferWithLength:subMaxSeq options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufCosAudio = (reuse_end > 0u) ? [dev newBufferWithLength:(size_t)subMaxSeq * 96u * 4u options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufSinAudio = (reuse_end > 0u) ? [dev newBufferWithLength:(size_t)subMaxSeq * 96u * 4u options:MTLResourceStorageModeShared] : nil;
 
         float *vid_morton_in = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         float *proj_tmp      = (float *)h3_alloc_aligned(64, (size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u);
@@ -773,10 +809,14 @@ int main(int argc, const char **argv) {
         float *vel_aud       = (float *)h3_alloc_aligned(64, (size_t)N_audio * H3_AUDIO_CHANNELS * 4u);
 
         H3TaylorCache tcache = {};
-        float *hStageSnap = NULL;
-        if (mode_b) {
+        float    *hStageSnap = NULL;
+        uint32_t *act_idx    = NULL;
+        uint8_t  *act_mask   = NULL;
+        if (reuse_end > 0u) {
             h3_taylor_cache_init(&tcache, fullL.seq_len);
-            hStageSnap = (float *)h3_alloc_aligned(64, (size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u);
+            hStageSnap = (float    *)h3_alloc_aligned(64, (size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u);
+            act_idx    = (uint32_t *)h3_alloc_aligned(64, (size_t)fullL.num_video * sizeof(uint32_t));
+            act_mask   = (uint8_t  *)h3_alloc_aligned(64, (size_t)fullL.num_video);
         }
 
         double total_sec = 0.0, peak_rss = current_phys_footprint_gib();
@@ -798,11 +838,18 @@ int main(int argc, const char **argv) {
             const float t_slot3 = (!adaptive_hires && N_kf > 0u) ? t_kf : t_bg;
 
             int step_coarse = 0, step_record_tc = 0, step_taylor_skip = 0;
-            if (mode_b && steps >= 4u) {
-                if (step < 2u)       step_coarse = 1;
-                else if (step == 2u) step_record_tc = 1;
-                else if (step == 3u && steps == 4u) step_taylor_skip = 1;
-                else if (step == 3u) step_taylor_skip = 1;
+            if (coarse_steps > 0u && step < coarse_steps) {
+                step_coarse = 1;
+            }
+            if (reuse_end > 0u && !step_coarse && steps >= 4u) {
+                if (steps == 4u) {
+                    if (step == 1u || step == 2u) step_record_tc = 1;
+                    else if (step == 3u && tcache.history_len >= 1) step_taylor_skip = 1;
+                } else {
+                    // Multi-step (e.g. 6-8 step W8): record 2,3 -> reuse 4 -> refresh record 5 -> reuse 6,7!
+                    if (step == 2u || step == 3u || step == 5u) step_record_tc = 1;
+                    else if ((step == 4u || step >= 6u) && tcache.history_len >= 1) step_taylor_skip = 1;
+                }
             }
 
             const H3PackedLayout *CurL = step_coarse ? &coarseL : &fullL;
@@ -852,19 +899,14 @@ int main(int argc, const char **argv) {
             memcpy(bufSin.contents, CurL->rope_sin, (size_t)S * 96u * 4u);
 
             const uint32_t validS = NV + N_audio + T_text + stepKf;
-            const uint32_t validAT = N_audio + T_text;
-            if (step_taylor_skip) {
-                memset(bufIdxAudio.contents, 1, audioTextSeq);
-                memset(bufCosAudio.contents, 0, (size_t)audioTextSeq * 96u * 4u);
-                memset(bufSinAudio.contents, 0, (size_t)audioTextSeq * 96u * 4u);
-                memcpy(bufIdxAudio.contents, CurL->token_tags + NV, validAT);
-                memcpy(bufCosAudio.contents, CurL->rope_cos + (size_t)NV * 96u, (size_t)validAT * 96u * 4u);
-                memcpy(bufSinAudio.contents, CurL->rope_sin + (size_t)NV * 96u, (size_t)validAT * 96u * 4u);
-            }
+            const uint32_t validAT = N_audio + T_text + stepKf;
+            uint32_t cur_n_act = 0u;
+            uint32_t cur_sub_seq = ((validAT + 63u) / 64u) * 64u;
+            uint32_t cur_sub_valid = validAT;
 
             uint32_t realCubes = (validS + 63u) / 64u;
             uint32_t pinStartCube = NV / 64u; // Pin ALL audio + text + keyframe cubes (including boundary cube!)
-            uint32_t eff_pct = (sparse_pct > 0u) ? sparse_pct : (mode_b ? 50u : 0u);
+            uint32_t eff_pct = (sparse_pct > 0u) ? sparse_pct : (mode_b ? 25u : 0u);
             uint32_t topk = 0u;
             // Annealed Prompt-Key Logit Gain: steers video queries toward prompt text during
             // layout-forming Steps 0..1 (100%) and Step 2 (50%), tapering to 0 on Steps 3+!
@@ -931,27 +973,82 @@ int main(int argc, const char **argv) {
                 }
 
                 if (step_record_tc) {
+                    if (l == 8u) h3_taylor_snapshot_b7(&tcache, (const float *)bufH.contents, NV);
                     for (uint32_t st = 0; st < 3u; ++st)
-                        if (l == tcache.stage_start[st])
+                        if (tcache.stage_end[st] <= reuse_end && l == tcache.stage_start[st])
                             memcpy(hStageSnap, bufH.contents, (size_t)S * H3_HIDDEN_SIZE * 4u);
                 }
 
                 H3BlockProfile bp = {};
-                if (step_taylor_skip && l >= 8u && l <= 31u) {
+                if (step_taylor_skip && l >= 8u && l <= reuse_end) {
                     if (l == 8u) {
-                        h3_taylor_apply_video_extrap(&tcache, 0u, sig_v, (float *)bufH.contents, NV);
-                        memset(bufHAudio.contents, 0, (size_t)audioTextSeq * H3_HIDDEN_SIZE * 4u);
-                        memcpy(bufHAudio.contents, ((const float *)bufH.contents) + (size_t)NV * H3_HIDDEN_SIZE,
-                               (size_t)validAT * H3_HIDDEN_SIZE * 4u);
+                        // Active-Set Sparse Token Flow: pick top-p% highest-drift video tokens to run EXACT!
+                        if (max_act_vid > 0u) {
+                            cur_n_act = h3_taylor_select_active_tokens(&tcache, (const float *)bufH.contents,
+                                                                       NV, max_act_vid, act_idx, act_mask);
+                        } else {
+                            cur_n_act = 0u;
+                            memset(act_mask, 0, NV);
+                        }
+                        cur_sub_valid = cur_n_act + validAT;
+                        cur_sub_seq   = ((cur_sub_valid + 63u) / 64u) * 64u;
+
+                        // Pack [active_video | audio | text | keyframes] into bufHAudio + tags/RoPE!
+                        float   *subH   = (float   *)bufHAudio.contents;
+                        uint8_t *subIdx = (uint8_t *)bufIdxAudio.contents;
+                        float   *subCos = (float   *)bufCosAudio.contents;
+                        float   *subSin = (float   *)bufSinAudio.contents;
+                        const float *fullH = (const float *)bufH.contents;
+                        memset(subH,   0, (size_t)cur_sub_seq * H3_HIDDEN_SIZE * 4u);
+                        memset(subIdx, 1, cur_sub_seq);
+                        memset(subCos, 0, (size_t)cur_sub_seq * 96u * 4u);
+                        memset(subSin, 0, (size_t)cur_sub_seq * 96u * 4u);
+                        for (uint32_t i = 0; i < cur_n_act; ++i) {
+                            uint32_t src_r = act_idx[i];
+                            memcpy(subH + (size_t)i * H3_HIDDEN_SIZE, fullH + (size_t)src_r * H3_HIDDEN_SIZE,
+                                   H3_HIDDEN_SIZE * sizeof(float));
+                            subIdx[i] = CurL->token_tags[src_r];
+                            memcpy(subCos + (size_t)i * 96u, CurL->rope_cos + (size_t)src_r * 96u, 96u * sizeof(float));
+                            memcpy(subSin + (size_t)i * 96u, CurL->rope_sin + (size_t)src_r * 96u, 96u * sizeof(float));
+                        }
+                        memcpy(subH   + (size_t)cur_n_act * H3_HIDDEN_SIZE, fullH + (size_t)NV * H3_HIDDEN_SIZE,
+                               (size_t)validAT * H3_HIDDEN_SIZE * sizeof(float));
+                        memcpy(subIdx + cur_n_act, CurL->token_tags + NV, validAT);
+                        memcpy(subCos + (size_t)cur_n_act * 96u, CurL->rope_cos + (size_t)NV * 96u, (size_t)validAT * 96u * sizeof(float));
+                        memcpy(subSin + (size_t)cur_n_act * 96u, CurL->rope_sin + (size_t)NV * 96u, (size_t)validAT * 96u * sizeof(float));
+
+                        // Apply cached macro-residual stage 0 ONLY to frozen video rows!
+                        h3_taylor_apply_video_extrap_ex(&tcache, 0u, sched.u_knots[step], taylor_damping,
+                                                        act_mask, (float *)bufH.contents, NV);
                     } else if (l == 20u) {
-                        h3_taylor_apply_video_extrap(&tcache, 1u, sig_v, (float *)bufH.contents, NV);
+                        h3_taylor_apply_video_extrap_ex(&tcache, 1u, sched.u_knots[step], taylor_damping,
+                                                        act_mask, (float *)bufH.contents, NV);
+                    } else if (l == 32u) {
+                        h3_taylor_apply_video_extrap_ex(&tcache, 2u, sched.u_knots[step], taylor_damping,
+                                                        act_mask, (float *)bufH.contents, NV);
                     }
+
+                    uint32_t saved_pk0 = engine.promptKeyStart, saved_pk1 = engine.promptKeyEnd, saved_pqe = engine.promptQueryEnd;
+                    engine.promptKeyStart = cur_n_act + N_audio + prompt_text_offset;
+                    engine.promptKeyEnd   = cur_n_act + N_audio + T_text;
+                    engine.promptQueryEnd = cur_n_act;
                     bp = [engine runBlock:&bw hiddenStates:bufHAudio adalnModBuf:bufMod adalnIdx:bufIdxAudio
                                   ropeCos:bufCosAudio ropeSin:bufSinAudio
-                                   seqLen:audioTextSeq validSeqLen:validAT pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:(hdr.apply_hadamard != 0u)];
-                    if (l == 31u) {
-                        memcpy(((float *)bufH.contents) + (size_t)NV * H3_HIDDEN_SIZE, bufHAudio.contents,
-                               (size_t)validAT * H3_HIDDEN_SIZE * 4u);
+                                   seqLen:cur_sub_seq validSeqLen:cur_sub_valid pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:(hdr.apply_hadamard != 0u)];
+                    engine.promptKeyStart = saved_pk0;
+                    engine.promptKeyEnd   = saved_pk1;
+                    engine.promptQueryEnd = saved_pqe;
+
+                    if (l == reuse_end) {
+                        // Scatter exact active video rows + exact audio/text/keyframe rows back into bufH!
+                        float *fullH = (float *)bufH.contents;
+                        const float *subH = (const float *)bufHAudio.contents;
+                        for (uint32_t i = 0; i < cur_n_act; ++i) {
+                            memcpy(fullH + (size_t)act_idx[i] * H3_HIDDEN_SIZE, subH + (size_t)i * H3_HIDDEN_SIZE,
+                                   H3_HIDDEN_SIZE * sizeof(float));
+                        }
+                        memcpy(fullH + (size_t)NV * H3_HIDDEN_SIZE, subH + (size_t)cur_n_act * H3_HIDDEN_SIZE,
+                               (size_t)validAT * H3_HIDDEN_SIZE * sizeof(float));
                     }
                 } else {
                     // Edge layers stay 100% exact dense: SVG-EAR preserves global context via centroid
@@ -1006,11 +1103,11 @@ int main(int argc, const char **argv) {
 
                 if (step_record_tc) {
                     for (uint32_t st = 0; st < 3u; ++st)
-                        if (l == tcache.stage_end[st])
+                        if (tcache.stage_end[st] <= reuse_end && l == tcache.stage_end[st])
                             h3_taylor_record_stage(&tcache, st, hStageSnap, (const float *)bufH.contents);
                 }
             }
-            if (step_record_tc) h3_taylor_advance_step(&tcache, sig_v);
+            if (step_record_tc) h3_taylor_advance_step(&tcache, sched.u_knots[step]);
 
             // Frontier 5B: 168x-faster V_r-Collapsed norm_out (1.22e-9 error!) for (t_v, t_a, t_bg)!
             float gamma_v[H3_TIME_EMBED_DIM], gamma_a[H3_TIME_EMBED_DIM], gamma_bg[H3_TIME_EMBED_DIM];
@@ -1084,15 +1181,15 @@ int main(int argc, const char **argv) {
             const float ratio_v  = (sig_v  > 1e-8f) ? (sig_v_next  / sig_v)  : 0.0f;
             const float ratio_bg = (sig_bg > 1e-8f) ? (sig_bg_next / sig_bg) : 0.0f;
             const float ratio_a  = (sig_a  > 1e-8f) ? (sig_a_next  / sig_a)  : 0.0f;
-            const int use_ab2_v  = (ode_beta > 1e-6f && step > 0u && !step_coarse && !(mode_b && step == 2u));
+            const int use_ab2_v  = (ode_beta > 1e-6f && step > 0u && !step_coarse && !(coarse_steps > 0u && step == coarse_steps));
             const int use_ab2_a  = (ode_beta > 1e-6f && step > 0u && !keep_audio);
             const float c_ab2_v  = use_ab2_v ? (ode_beta * h3_if_ab2_u_coeff(sched.u_knots[step], sched.u_knots[step + 1u], sched.u_knots[step - 1u], shift_v)) : 0.0f;
             const float c_ab2_bg = (use_ab2_v && adaptive_hires) ? (ode_beta * h3_if_ab2_u_coeff(sched_bg.u_knots[step], sched_bg.u_knots[step + 1u], sched_bg.u_knots[step - 1u], shift_v)) : 0.0f;
             const float c_ab2_a  = use_ab2_a ? (ode_beta * h3_if_ab2_u_coeff(sched.u_knots[step], sched.u_knots[step + 1u], sched.u_knots[step - 1u], shift_a)) : 0.0f;
 
             float *vid_target = step_coarse ? vid_x_coarse : vid_x_raster;
-            if (step_coarse && step == 1u) {
-                // Frontier 4: Spectral-Exact 2D DCT-II + Wiener HF Bridge from Coarse -> Full Resolution!
+            if (step_coarse && step + 1u == coarse_steps) {
+                // Frontier 4: Spectral-Exact 2D DCT-II + Wiener HF Bridge + Raised-Cosine Taper from Coarse -> Full!
                 float *x0_coarse = (float *)malloc((size_t)NV * H3_VIDEO_PATCH_DIM * sizeof(float));
                 for (uint32_t m = 0; m < NV; ++m) {
                     uint32_t r = CurL->morton_to_raster[m];
@@ -1101,8 +1198,8 @@ int main(int argc, const char **argv) {
                     float       *x0 = x0_coarse + (size_t)r * H3_VIDEO_PATCH_DIM;
                     for (uint32_t c = 0; c < H3_VIDEO_PATCH_DIM; ++c) x0[c] = xm[c] + sig_v * (vm[c] + proj_out_b[c]);
                 }
-                h3_pyramid_upsample_renoise(x0_coarse, vid_eps_raster, vid_x_raster,
-                                            T_lat, H_patch, W_patch, H3_VIDEO_PATCH_DIM, sig_v_next);
+                h3_pyramid_upsample_renoise_tapered(x0_coarse, vid_eps_raster, vid_x_raster,
+                                                    T_lat, H_patch, W_patch, H3_VIDEO_PATCH_DIM, sig_v_next, coarse_taper);
                 free(x0_coarse);
             } else {
                 for (uint32_t m = 0; m < NV; ++m) {
@@ -1229,7 +1326,7 @@ int main(int argc, const char **argv) {
         printf("\n[h3_t6000] Finished %u steps in %.1f s (%.2f min) | %.1f eff tok/s | Peak RSS=%.2f GiB\n",
                steps, total_sec, total_sec / 60.0, ((double)fullL.seq_len * steps) / total_sec, peak_rss);
 
-        free(hStageSnap); h3_taylor_cache_free(&tcache);
+        free(hStageSnap); free(act_idx); free(act_mask); h3_taylor_cache_free(&tcache);
         h3_layout_free(&fullL); h3_layout_free(&coarseL);
         free(vid_eps_raster); free(vid_x_raster); free(vid_x_coarse); free(aud_x);
         free(vid_D_prev); free(aud_D_prev); free(vid_is_bg); free(norm_out_vr); free(kf_lat); free(kf_hidden);

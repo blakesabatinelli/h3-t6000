@@ -49,6 +49,7 @@ struct FlashAttnParamsHost {
     float    out_scale;
     uint32_t prompt_k0, prompt_k1, prompt_q_end;
     float    prompt_bias_log2e;
+    uint32_t q_offset;
 };
 
 struct SwiGluChunkParamsHost {
@@ -82,15 +83,18 @@ typedef struct {
     _Atomic uint64_t done_gen;
     _Atomic int      sleeping;
     int              initialized;
-    int              mode; // 0 = linear eval_slot, 1 = dense attn heads
+    int              mode; // 0 = linear eval_slot, 1 = dense attn heads, 2 = sparse SVG-EAR attn heads
     H3AneKernel     *kern;
     int              slot;
     // Attention mode arguments
     const __fp16    *Q_hm;
     const __fp16    *K_hm;
     const __fp16    *V_hm;
+    const __fp16    *K_sum;
+    const __fp16    *V_sum;
+    const float     *ear_scores;
     __fp16          *O_out;
-    uint32_t         validS, num_heads, h_begin, h_end;
+    uint32_t         validS, num_heads, pad_cubes, pin_cubes, topk_cubes, h_begin, h_end;
     uint32_t         pk0, pk1, pqe;
     float            prompt_gain;
     double           ms_eval;
@@ -128,7 +132,7 @@ static void *ane_runner_loop(void *arg) {
         double t0 = h3_now_sec();
         if (g_ane_runner.mode == 0) {
             g_ane_runner.rc = h3_ane_eval_slot(g_ane_runner.kern, g_ane_runner.slot);
-        } else {
+        } else if (g_ane_runner.mode == 1) {
             g_ane_runner.rc = h3_ane_run_attn_heads(g_ane_runner.kern,
                                                     g_ane_runner.Q_hm, g_ane_runner.K_hm, g_ane_runner.V_hm,
                                                     g_ane_runner.O_out,
@@ -136,6 +140,16 @@ static void *ane_runner_loop(void *arg) {
                                                     g_ane_runner.h_begin, g_ane_runner.h_end,
                                                     g_ane_runner.pk0, g_ane_runner.pk1, g_ane_runner.pqe,
                                                     g_ane_runner.prompt_gain);
+        } else {
+            g_ane_runner.rc = h3_ane_run_attn_ear_heads(g_ane_runner.kern,
+                                                        g_ane_runner.Q_hm, g_ane_runner.K_hm, g_ane_runner.V_hm,
+                                                        g_ane_runner.K_sum, g_ane_runner.V_sum, g_ane_runner.ear_scores,
+                                                        g_ane_runner.O_out,
+                                                        g_ane_runner.validS, g_ane_runner.num_heads,
+                                                        g_ane_runner.pad_cubes, g_ane_runner.pin_cubes, g_ane_runner.topk_cubes,
+                                                        g_ane_runner.h_begin, g_ane_runner.h_end,
+                                                        g_ane_runner.pk0, g_ane_runner.pk1, g_ane_runner.pqe,
+                                                        g_ane_runner.prompt_gain);
         }
         g_ane_runner.ms_eval = (h3_now_sec() - t0) * 1e3;
         atomic_store_explicit(&g_ane_runner.done_gen, my_gen, memory_order_release);
@@ -189,6 +203,38 @@ static void ane_runner_launch_attn(H3AneKernel *kern,
     g_ane_runner.O_out       = O_out;
     g_ane_runner.validS      = validS;
     g_ane_runner.num_heads   = num_heads;
+    g_ane_runner.h_begin     = h_begin;
+    g_ane_runner.h_end       = h_end;
+    g_ane_runner.pk0         = pk0;
+    g_ane_runner.pk1         = pk1;
+    g_ane_runner.pqe         = pqe;
+    g_ane_runner.prompt_gain = prompt_gain;
+    ane_runner_kick();
+}
+
+static void ane_runner_launch_attn_ear(H3AneKernel *kern,
+                                       const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                                       const __fp16 *K_sum, const __fp16 *V_sum, const float *ear_scores,
+                                       __fp16 *O_out, uint32_t validS, uint32_t num_heads,
+                                       uint32_t pad_cubes, uint32_t pin_cubes, uint32_t topk_cubes,
+                                       uint32_t h_begin, uint32_t h_end,
+                                       uint32_t pk0, uint32_t pk1, uint32_t pqe, float prompt_gain)
+{
+    ane_runner_ensure_init();
+    g_ane_runner.mode        = 2;
+    g_ane_runner.kern        = kern;
+    g_ane_runner.Q_hm        = Q_hm;
+    g_ane_runner.K_hm        = K_hm;
+    g_ane_runner.V_hm        = V_hm;
+    g_ane_runner.K_sum       = K_sum;
+    g_ane_runner.V_sum       = V_sum;
+    g_ane_runner.ear_scores  = ear_scores;
+    g_ane_runner.O_out       = O_out;
+    g_ane_runner.validS      = validS;
+    g_ane_runner.num_heads   = num_heads;
+    g_ane_runner.pad_cubes   = pad_cubes;
+    g_ane_runner.pin_cubes   = pin_cubes;
+    g_ane_runner.topk_cubes  = topk_cubes;
     g_ane_runner.h_begin     = h_begin;
     g_ane_runner.h_end       = h_end;
     g_ane_runner.pk0         = pk0;
@@ -330,6 +376,8 @@ typedef struct {
     id<MTLComputePipelineState> _psoEarProbe;
     id<MTLComputePipelineState> _psoAttnDense;
     id<MTLComputePipelineState> _psoAttnSparse;
+    id<MTLComputePipelineState> _psoAttnDiagGhostDense;
+    id<MTLComputePipelineState> _psoAttnDiagGhostSparse;
     id<MTLComputePipelineState> _psoSwiGluDual;
     id<MTLComputePipelineState> _psoSwiGluBfp;
     id<MTLComputePipelineState> _psoGatedAdd;
@@ -380,12 +428,16 @@ typedef struct {
     H3AneSlot    _ane1792;            // K=3584, OC=1792 (ff_down slabs)
     H3AneKernel *_aneAttn;            // Lazy-compiled Tri-Silicon Exact Dense FlashAttn-2!
     BOOL         _aneAttnTried;
+    H3AneKernel *_aneAttnSparse;      // Lazy-compiled Tri-Silicon G=4 Super-Cube SVG-EAR Sparse FlashAttn-2!
+    uint32_t     _aneAttnSparseKeff;
+    BOOL         _aneAttnSparseFailed;
 
     // Dynamic online load-balancers across GPU / Dual-AMX / ANE (self-adapts under thermal shifts!)
     float    _linGpuFrac;          // Fraction of non-ANE tokens assigned to GPU (starts 0.44)
     uint32_t _attnGpuHeads;        // Heads assigned to GPU during Co-Exec Dense FlashAttn (starts 17/56)
-    uint32_t _attnGpuHeadsSparse;  // Separate GPU head split for 2-way GPU+AMX Sparse FlashAttn (starts 28/56)
+    uint32_t _attnGpuHeadsSparse;  // Separate GPU head split for Sparse FlashAttn (starts 19/56 Tri or 28/56 Dual)
     uint32_t _attnAneHeads;        // Heads assigned to ANE during Tri-Silicon Dense FlashAttn (starts 14/56)
+    uint32_t _attnAneHeadsSparse;  // Heads assigned to ANE during Tri-Silicon SVG-EAR Sparse FlashAttn (starts 18/56)
 
     uint32_t _maxSeqLen;
     uint32_t _maxCubes;
@@ -424,8 +476,10 @@ typedef struct {
     _psoQkRopeHM    = load_pso(device, library, "h3_qk_norm_rope_headmajor");
     _psoCubePool    = load_pso(device, library, "h3_cube_pool_nope32_and_kv");
     _psoEarProbe    = load_pso(device, library, "h3_svgear_error_probe");
-    _psoAttnDense   = load_pso(device, library, "h3_flash_attn_dense");
-    _psoAttnSparse  = load_pso(device, library, "h3_flash_attn_nope32_sparse");
+    _psoAttnDense           = load_pso(device, library, "h3_flash_attn_dense");
+    _psoAttnSparse          = load_pso(device, library, "h3_flash_attn_nope32_sparse");
+    _psoAttnDiagGhostDense  = load_pso(device, library, "h3_flash_attn_diag_ghost_dense");
+    _psoAttnDiagGhostSparse = load_pso(device, library, "h3_flash_attn_diag_ghost_sparse");
     _psoSwiGluDual    = load_pso(device, library, "h3_swiglu_dual_layout");
     _psoSwiGluBfp     = load_pso(device, library, "h3_swiglu_dual_layout_bfp");
     _psoGatedAdd      = load_pso(device, library, "h3_gated_residual_add");
@@ -481,29 +535,35 @@ typedef struct {
     _bufRowExp     = allocShared((size_t)maxSeqLen);
     _bufAmxKPack   = allocShared((size_t)rawCubes * 128u * 64u * 2u);
 
-    _linGpuFrac         = 0.44f;
-    _attnGpuHeads       = 17u;
-    _attnGpuHeadsSparse = 28u;
-    _attnAneHeads       = 14u;
-    _enableAneAttn      = YES;
-    _aneAttn            = NULL;
-    _aneAttnTried       = NO;
-    _modSlots           = H3_MODALITY_NUM;
+    _linGpuFrac           = 0.44f;
+    _attnGpuHeads         = 22u;
+    _attnGpuHeadsSparse   = 22u;
+    _attnAneHeads         = 13u;
+    _attnAneHeadsSparse   = 15u;
+    _enableAneAttn        = YES;
+    _aneAttn              = NULL;
+    _aneAttnTried         = NO;
+    _aneAttnSparse        = NULL;
+    _aneAttnSparseKeff    = 0u;
+    _aneAttnSparseFailed  = NO;
+    _modSlots             = H3_MODALITY_NUM;
 
-    // Compile the 3 universal zero-recompile ANE Tri-Silicon kernels once at startup!
+    // Compile the 3 universal zero-recompile Zero-Transpose ANE Tri-Silicon kernels once at startup!
+    //   M1 Pro ANE SRAM cliff is strictly at S=4096 (2x2688 @ S=4096 hits 6.25 TFLOPS, err=3.02e-4;
+    //   S=5120 drops 2.3x to 3.33 TFLOPS!).
     _aneActive = NO;
     if (enableAne && maxSeqLen >= 2560u) {
-        // Dynamically size ANE slice to ~40% of maxSeqLen (3840 stays strictly under M1 ANE SRAM cliff!)
-        uint32_t trySeq = 3840u;
-        if (maxSeqLen >= 14000u)      trySeq = 5120u;
-        else if (maxSeqLen >= 8800u)  trySeq = 3840u;
+        uint32_t trySeq = 4096u;
+        if (maxSeqLen >= 8800u)       trySeq = 4096u;
         else if (maxSeqLen >= 6400u)  trySeq = 3072u;
         else if (maxSeqLen >= 4800u)  trySeq = 2048u;
         else                          trySeq = 1536u;
-        BOOL ok5 = init_ane_slot(device, &_ane5376, 1344u, 4u, 1792u, trySeq);
+        // 2x2688 Zero-Transpose W^T@X hits 6.25 TFLOPS (+22.4% vs 4x1344, 3.3x faster compile!)
+        BOOL ok5 = init_ane_slot(device, &_ane5376, 2688u, 2u, 1792u, trySeq);
+        if (!ok5) ok5 = init_ane_slot(device, &_ane5376, 1344u, 4u, 1792u, trySeq);
         if (!ok5 && trySeq > 3840u) {
             trySeq = 3840u;
-            ok5 = init_ane_slot(device, &_ane5376, 1344u, 4u, 1792u, trySeq);
+            ok5 = init_ane_slot(device, &_ane5376, 2688u, 2u, 1792u, trySeq);
         }
         if (!ok5 && trySeq > 3072u) {
             trySeq = 3072u;
@@ -515,8 +575,9 @@ typedef struct {
         }
         // K=7168 -> 4x1792, OC=896 (stays strictly inside M1 Pro ANE SRAM cliff!)
         BOOL ok7 = ok5 && init_ane_slot(device, &_ane7168, 1792u, 4u, 896u, trySeq);
-        // K=3584 -> 4x896, OC=1792 (stays strictly inside M1 Pro ANE SRAM cliff!)
-        BOOL ok1 = ok7 && init_ane_slot(device, &_ane1792, 896u, 4u, 1792u, trySeq);
+        // K=3584 -> 2x1792, OC=1792 (Zero-Transpose 2-chunk sweet spot, fallback 4x896)
+        BOOL ok1 = ok7 && (init_ane_slot(device, &_ane1792, 1792u, 2u, 1792u, trySeq) ||
+                           init_ane_slot(device, &_ane1792, 896u, 4u, 1792u, trySeq));
         if (ok1) {
             _aneActive = YES;
             _aneSeq = trySeq;
@@ -537,7 +598,8 @@ typedef struct {
     if (_ane5376.kern) h3_ane_destroy(_ane5376.kern);
     if (_ane7168.kern) h3_ane_destroy(_ane7168.kern);
     if (_ane1792.kern) h3_ane_destroy(_ane1792.kern);
-    if (_aneAttn)      h3_ane_destroy(_aneAttn);
+    if (_aneAttn)       h3_ane_destroy(_aneAttn);
+    if (_aneAttnSparse) h3_ane_destroy(_aneAttnSparse);
 }
 
 // Compute dynamically balanced token splits across GPU + Direct ANE + Dual-AMX
@@ -990,13 +1052,12 @@ typedef struct {
     }
     prof.ms_nope_scout = (h3_now_sec() - t0) * 1e3;
 
-    // Step 5: Head-Major Zero-Copy FlashAttention-2 (Tri-Silicon GPU + Dual-AMX + Direct ANE in Dense mode!)
+    // Step 5: Head-Major Zero-Copy FlashAttention-2 (Tri-Silicon GPU + Dual-AMX + Direct ANE in BOTH Dense & SVG-EAR Sparse!)
     if (sparseTopK == 0u && _aneActive && _enableAneAttn && !_aneAttnTried && attnSeq >= 4096u && _maxSeqLen <= 12288u) {
         _aneAttnTried = YES;
         uint32_t sPad = ((_maxSeqLen + 31u) / 32u) * 32u;
-        uint32_t bq = ((sPad / 4u + 63u) / 64u) * 64u;
-        if (bq > 2368u) bq = 2368u;
-        if (bq < 512u)  bq = 512u;
+        // BQ=128 keeps score tensor near M1 ANE's SRAM sweet spot (~35.9 ms/head vs 39.7 ms at BQ=2368)!
+        uint32_t bq = (sPad >= 4096u) ? 128u : 512u;
         _aneAttn = h3_ane_compile_dyn_attn_ex(H3_HEAD_DIM, sPad, bq, 1u, 0,
                                               1.0f / sqrtf((float)H3_HEAD_DIM), 1.0f / 64.0f);
     }
@@ -1024,20 +1085,32 @@ typedef struct {
 
             struct FlashAttnParamsHost fp = {
                 attnSeq, H3_NUM_HEADS, padCubes, 0u, invSqrtD, 0.0f, pinStartTok, 0u, attnOutScale,
-                _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e
+                _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e, 0u
             };
             id<MTLCommandBuffer> gpuCb = nil;
             if (hGpu > 0u) {
                 gpuCb = [_queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [gpuCb computeCommandEncoder];
-                [enc setComputePipelineState:_psoAttnDense];
-                [enc setBuffer:_bufQhm offset:0 atIndex:0];
-                [enc setBuffer:_bufKhm offset:0 atIndex:1];
-                [enc setBuffer:_bufVhm offset:0 atIndex:2];
-                [enc setBuffer:_bufQ   offset:0 atIndex:3];
-                [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 15u) / 16u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (attnSeq >= 256u) {
+                    // Diag-Ghost Dense (4-SG Split-D BQ=32, 0 Os TG SRAM, Lazy Diagonal-MMA Rescale -> 1.5x-1.8x faster!)
+                    [enc setComputePipelineState:_psoAttnDiagGhostDense];
+                    [enc setBuffer:_bufQhm offset:0 atIndex:0];
+                    [enc setBuffer:_bufKhm offset:0 atIndex:1];
+                    [enc setBuffer:_bufVhm offset:0 atIndex:2];
+                    [enc setBuffer:_bufQ   offset:0 atIndex:3];
+                    [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 31u) / 32u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:_psoAttnDense];
+                    [enc setBuffer:_bufQhm offset:0 atIndex:0];
+                    [enc setBuffer:_bufKhm offset:0 atIndex:1];
+                    [enc setBuffer:_bufVhm offset:0 atIndex:2];
+                    [enc setBuffer:_bufQ   offset:0 atIndex:3];
+                    [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 15u) / 16u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
                 [enc endEncoding];
                 [gpuCb commit];
             }
@@ -1116,37 +1189,108 @@ typedef struct {
                 }
             }
         } else {
-            // Co-Execute Audio/Keyframe-Exact Block-Sparse (or SVG-EAR + Linear Compensation!) across GPU + Dual-AMX!
-            uint32_t hGpu = (attnSeq >= 1024u) ? _attnGpuHeadsSparse : ((attnSeq >= 128u) ? 28u : H3_NUM_HEADS);
-            if (hGpu > H3_NUM_HEADS) hGpu = H3_NUM_HEADS;
+            // Co-Execute Tri-Silicon Audio/Keyframe-Exact SVG-EAR Sparse FlashAttn-2 across GPU + Direct ANE + Dual-AMX!
+            // On ANE: G=12 temporal super-slab (BQ=768 sub-tiled in SRAM!) with +19 extra key cubes (K=37->56):
+            //   - 2.5x LESS DRAM gather traffic than G=4 (22 MB vs 55 MB/head -> minimal bus contention!)
+            //   - 1.54 TFLOPS (11.4 ms/head!), strictly tighter real-weight Block-24 error (0.151 vs 0.163)!
+            const uint32_t pin0 = (pinStartCube > 0u && pinStartCube <= rawCubes) ? pinStartCube : rawCubes;
+            uint32_t aneTopK = sparseTopK + 19u;
+            if (aneTopK > rawCubes) aneTopK = rawCubes;
+            uint32_t needKeff = ((aneTopK * 64u + pin0 + 31u) / 32u) * 32u;
+
+            BOOL canAneSparse = (useSummaryKV && _aneActive && _enableAneAttn && !_aneAttnSparseFailed &&
+                                 attnSeq >= 4096u && pin0 >= 36u && aneTopK < rawCubes && needKeff <= 6144u);
+            if (canAneSparse && (_aneAttnSparse == NULL || needKeff > _aneAttnSparseKeff)) {
+                if (_aneAttnSparse) { h3_ane_destroy(_aneAttnSparse); _aneAttnSparse = NULL; }
+                _aneAttnSparse = h3_ane_compile_dyn_sparse_attn(H3_HEAD_DIM, 768u, needKeff, 3u, 0, invSqrtD, attnOutScale);
+                if (_aneAttnSparse) {
+                    _aneAttnSparseKeff = needKeff;
+                } else {
+                    _aneAttnSparseFailed = YES;
+                }
+            }
+            const BOOL useAneSparse = (canAneSparse && _aneAttnSparse != NULL && needKeff <= _aneAttnSparseKeff);
+
+            uint32_t hAne = useAneSparse ? _attnAneHeadsSparse : 0u;
+            uint32_t hGpu = (attnSeq >= 1024u) ? (useAneSparse ? _attnGpuHeadsSparse : 28u) : ((attnSeq >= 128u) ? 28u : H3_NUM_HEADS);
+            if (hGpu + hAne > H3_NUM_HEADS) hGpu = H3_NUM_HEADS - hAne;
+            uint32_t hAmx = H3_NUM_HEADS - hGpu - hAne;
             prof.attn_gpu_heads = hGpu;
-            prof.attn_ane_heads = 0u;
+            prof.attn_ane_heads = hAne;
 
             struct FlashAttnParamsHost fp = {
                 attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, invSqrtD,
                 useSummaryKV ? logf(64.0f) : 0.0f, pinStartTok, 0u, attnOutScale,
-                _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e
+                _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e, 0u
             };
             id<MTLCommandBuffer> gpuCb = nil;
-            if (hGpu > 0u) {
+            const BOOL doGpuPinnedTail = (hAne > 0u && pinStartTok > 0u && pinStartTok < attnSeq);
+            if (hGpu > 0u || doGpuPinnedTail) {
                 gpuCb = [_queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [gpuCb computeCommandEncoder];
-                [enc setComputePipelineState:_psoAttnSparse];
-                [enc setBuffer:_bufQhm     offset:0 atIndex:0];
-                [enc setBuffer:_bufKhm     offset:0 atIndex:1];
-                [enc setBuffer:_bufVhm     offset:0 atIndex:2];
-                [enc setBuffer:_bufTopKIdx offset:0 atIndex:3];
-                [enc setBuffer:_bufKSum    offset:0 atIndex:4];
-                [enc setBuffer:_bufVSum    offset:0 atIndex:5];
-                [enc setBuffer:_bufQ       offset:0 atIndex:6];
-                [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 15u) / 16u, 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (hGpu > 0u) {
+                    if (attnSeq >= 256u) {
+                        // Diag-Ghost SVG-EAR Sparse (4-SG Split-D BQ=32, 0 Os TG SRAM, 4x K/V reuse!)
+                        [enc setComputePipelineState:_psoAttnDiagGhostSparse];
+                        [enc setBuffer:_bufQhm     offset:0 atIndex:0];
+                        [enc setBuffer:_bufKhm     offset:0 atIndex:1];
+                        [enc setBuffer:_bufVhm     offset:0 atIndex:2];
+                        [enc setBuffer:_bufTopKIdx offset:0 atIndex:3];
+                        [enc setBuffer:_bufKSum    offset:0 atIndex:4];
+                        [enc setBuffer:_bufVSum    offset:0 atIndex:5];
+                        [enc setBuffer:_bufQ       offset:0 atIndex:6];
+                        [enc setBytes:&fp length:sizeof(fp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 31u) / 32u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:_psoAttnSparse];
+                        [enc setBuffer:_bufQhm     offset:0 atIndex:0];
+                        [enc setBuffer:_bufKhm     offset:0 atIndex:1];
+                        [enc setBuffer:_bufVhm     offset:0 atIndex:2];
+                        [enc setBuffer:_bufTopKIdx offset:0 atIndex:3];
+                        [enc setBuffer:_bufKSum    offset:0 atIndex:4];
+                        [enc setBuffer:_bufVSum    offset:0 atIndex:5];
+                        [enc setBuffer:_bufQ       offset:0 atIndex:6];
+                        [enc setBytes:&fp length:sizeof(fp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 15u) / 16u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+                }
+                if (doGpuPinnedTail) {
+                    // Run 100% exact dense attention on the tiny pinned audio/text/keyframe rows (>= pinStartTok)
+                    // for ANE heads [hGpu .. hGpu + hAne) — completely disjoint from ANE's video rows [0 .. pinStartTok)!
+                    struct FlashAttnParamsHost fpTail = {
+                        attnSeq, H3_NUM_HEADS, padCubes, 0u, invSqrtD, 0.0f, pinStartTok, hGpu, attnOutScale,
+                        _promptKeyStart, _promptKeyEnd, _promptQueryEnd, 0.0f, pinStartTok
+                    };
+                    [enc setComputePipelineState:_psoAttnDense];
+                    [enc setBuffer:_bufQhm offset:0 atIndex:0];
+                    [enc setBuffer:_bufKhm offset:0 atIndex:1];
+                    [enc setBuffer:_bufVhm offset:0 atIndex:2];
+                    [enc setBuffer:_bufQ   offset:0 atIndex:3];
+                    [enc setBytes:&fpTail length:sizeof(fpTail) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(hAne, (attnSeq - pinStartTok + 15u) / 16u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
                 [enc endEncoding];
                 [gpuCb commit];
             }
 
-            if (hGpu < H3_NUM_HEADS) {
+            if (hAne > 0u) {
+                ane_runner_launch_attn_ear(_aneAttnSparse,
+                                           (const __fp16 *)_bufQhm.contents,
+                                           (const __fp16 *)_bufKhm.contents,
+                                           (const __fp16 *)_bufVhm.contents,
+                                           (const __fp16 *)_bufKSum.contents,
+                                           (const __fp16 *)_bufVSum.contents,
+                                           (const float  *)_bufEarScores.contents,
+                                           (__fp16 *)_bufQ.contents,
+                                           attnSeq, H3_NUM_HEADS, padCubes, pin0, aneTopK,
+                                           hGpu, hGpu + hAne,
+                                           _promptKeyStart, _promptKeyEnd, _promptQueryEnd, _promptLogitGain);
+            }
+
+            if (hAmx > 0u) {
                 double ta0 = h3_now_sec();
                 h3_amx_flash_attn_ear((const __fp16 *)_bufQhm.contents,
                                       (const __fp16 *)_bufKhm.contents,
@@ -1157,23 +1301,60 @@ typedef struct {
                                       (__fp16 *)_bufQ.contents,
                                       (__fp16 *)_bufAmxKPack.contents,
                                       attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, pinStartTok,
-                                      hGpu, H3_NUM_HEADS, invSqrtD, attnOutScale, pgPtr, 8);
+                                      hGpu + hAne, H3_NUM_HEADS, invSqrtD, attnOutScale, pgPtr, 8);
                 prof.ms_attn_amx = (h3_now_sec() - ta0) * 1e3;
             }
+
+            double ms_attn_ane = 0.0;
+            if (hAne > 0u) {
+                int rc = ane_runner_wait(&ms_attn_ane);
+                if (rc != 0) {
+                    fprintf(stderr, "[WARN] Direct ANE sparse attn failed (rc=%d); falling back to AMX for %u heads\n", rc, hAne);
+                    h3_amx_flash_attn_ear((const __fp16 *)_bufQhm.contents,
+                                          (const __fp16 *)_bufKhm.contents,
+                                          (const __fp16 *)_bufVhm.contents,
+                                          (const uint16_t *)_bufTopKIdx.contents,
+                                          (const __fp16 *)_bufKSum.contents,
+                                          (const __fp16 *)_bufVSum.contents,
+                                          (__fp16 *)_bufQ.contents,
+                                          (__fp16 *)_bufAmxKPack.contents,
+                                          attnSeq, H3_NUM_HEADS, padCubes, sparseTopK, pinStartTok,
+                                          hGpu, hGpu + hAne, invSqrtD, attnOutScale, pgPtr, 8);
+                    ms_attn_ane = 0.0;
+                }
+            }
+            prof.ms_attn_ane = ms_attn_ane;
 
             if (gpuCb) {
                 [gpuCb waitUntilCompleted];
                 prof.ms_attn_gpu = (gpuCb.GPUEndTime - gpuCb.GPUStartTime) * 1e3;
             }
 
-            if (attnSeq >= 1024u && hGpu > 0u && hGpu < H3_NUM_HEADS && prof.ms_attn_gpu > 1.0 && prof.ms_attn_amx > 1.0) {
-                double gpuPerHead = prof.ms_attn_gpu / (double)hGpu;
-                double amxPerHead = prof.ms_attn_amx / (double)(H3_NUM_HEADS - hGpu);
-                double idealGpu   = (double)H3_NUM_HEADS * amxPerHead / (gpuPerHead + amxPerHead);
-                int target = (int)lrint(0.5 * (double)hGpu + 0.5 * idealGpu);
-                if (target < 12) target = 12;
-                if (target > 48) target = 48;
-                _attnGpuHeadsSparse = (uint32_t)target;
+            // Online auto-tuning of 3-way (GPU + ANE + AMX) or 2-way (GPU + AMX) sparse head split!
+            if (attnSeq >= 1024u && hGpu > 0u && hAmx > 0u && prof.ms_attn_gpu > 1.0 && prof.ms_attn_amx > 1.0) {
+                if (hAne > 0u && ms_attn_ane > 1.0) {
+                    double rG = (double)hGpu / prof.ms_attn_gpu;
+                    double rA = (double)hAmx / prof.ms_attn_amx;
+                    double rN = (double)hAne / ms_attn_ane;
+                    double rT = rG + rA + rN;
+                    int tG = (int)lrint(0.5 * (double)hGpu + 0.5 * ((double)H3_NUM_HEADS * rG / rT));
+                    int tN = (int)lrint(0.5 * (double)hAne + 0.5 * ((double)H3_NUM_HEADS * rN / rT));
+                    if (tG < 8)  tG = 8;
+                    if (tG > 36) tG = 36;
+                    if (tN < 4)  tN = 4;
+                    if (tN > 28) tN = 28;
+                    if (tG + tN > (int)H3_NUM_HEADS - 8) tN = (int)H3_NUM_HEADS - 8 - tG;
+                    _attnGpuHeadsSparse = (uint32_t)tG;
+                    _attnAneHeadsSparse = (uint32_t)tN;
+                } else {
+                    double gpuPerHead = prof.ms_attn_gpu / (double)hGpu;
+                    double amxPerHead = prof.ms_attn_amx / (double)hAmx;
+                    double idealGpu   = (double)H3_NUM_HEADS * amxPerHead / (gpuPerHead + amxPerHead);
+                    int target = (int)lrint(0.5 * (double)hGpu + 0.5 * idealGpu);
+                    if (target < 12) target = 12;
+                    if (target > 48) target = 48;
+                    _attnGpuHeadsSparse = (uint32_t)target;
+                }
             }
         }
     }

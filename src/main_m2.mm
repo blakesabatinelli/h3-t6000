@@ -476,9 +476,34 @@ int main(int argc, const char **argv) {
             H3BlockProfile pDense9k = [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
                                                ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:YES];
 
+            // Back-to-back A/B at S=9472, K=37 (25% SVG-EAR): 2-way (G+A) vs 3-way Tri-Silicon (G+A+N G=12)!
+            engine.enableAneAttn = NO;
+            memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
+            [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
+                     ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:37u useSummaryKV:YES applyHadamard:YES];
+            memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
+            H3BlockProfile pSparse2Way = [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
+                                                  ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:37u useSummaryKV:YES applyHadamard:YES];
+
+            engine.enableAneAttn = YES;
+            // Warmup lazy ANE sparse attn compile + 3-way sparse balancer (2 warmup blocks), then time steady-state!
+            for (int w = 0; w < 2; ++w) {
+                memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
+                [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
+                         ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:37u useSummaryKV:YES applyHadamard:YES];
+            }
             memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
             H3BlockProfile pSparse9k = [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
-                                                ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:24u useSummaryKV:YES applyHadamard:YES];
+                                                ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:37u useSummaryKV:YES applyHadamard:YES];
+
+            // Also check exact Tri-vs-Dual parity on Dense (same math across GPU+AMX+ANE!)
+            memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
+            [dualEng runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
+                      ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:YES];
+            memcpy(hDual, bufH.contents, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
+            memcpy(bufH.contents, hInit, (size_t)MAX_S * H3_HIDDEN_SIZE * 4u);
+            [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
+                     ropeCos:bufCos ropeSin:bufSin seqLen:9472u validSeqLen:0u pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:YES];
 
             const float *hOut = (const float *)bufH.contents;
             int bad_vals = 0;
@@ -515,13 +540,19 @@ int main(int argc, const char **argv) {
                    pDense9k.ms_total, (pDense9k.ms_total * 50.0) / 1000.0, 9472.0 / ((pDense9k.ms_total * 50.0) / 1000.0),
                    pDense9k.ms_attn, pDense9k.ms_attn_gpu, pDense9k.ms_attn_amx, pDense9k.ms_attn_ane,
                    pDense9k.attn_gpu_heads, H3_NUM_HEADS - pDense9k.attn_gpu_heads - pDense9k.attn_ane_heads, pDense9k.attn_ane_heads);
-            printf("  TRI-SILICON   Sparse (GPU+AMX+ANE) : TOTAL = %.1f ms (50L = %.1f s -> %.1f tok/s) | Lin=%.2f TFLOPS\n",
+            printf("  TRI-SILICON   Sparse 2-Way (G+A)   : Attn=%.1f ms (G=%.1f/A=%.1f h=%u/%u)\n",
+                   pSparse2Way.ms_attn, pSparse2Way.ms_attn_gpu, pSparse2Way.ms_attn_amx,
+                   pSparse2Way.attn_gpu_heads, H3_NUM_HEADS - pSparse2Way.attn_gpu_heads);
+            printf("  TRI-SILICON   Sparse 3-Way (G+A+N) : TOTAL = %.1f ms (50L = %.1f s -> %.1f tok/s) | Lin=%.2f TFLOPS\n",
                    pSparse9k.ms_total, step50_sparse_s, 9472.0 / step50_sparse_s, lin_tf_t);
-            printf("    Norm1=%.1f | QKV=%.1f | RoPE+Pool=%.1f | Scout=%.1f | SparseAttn=%.1f | Out=%.1f | Norm2=%.1f | SwiGLU=%.1f ms\n",
+            printf("    Norm1=%.1f | QKV=%.1f | RoPE+Pool=%.1f | Scout=%.1f | SparseAttn=%.1f (G=%.1f/A=%.1f/N=%.1f h=%u/%u/%u) | Out=%.1f | Norm2=%.1f | SwiGLU=%.1f ms\n",
                    pSparse9k.ms_norm1, pSparse9k.ms_qkv, pSparse9k.ms_rope_pool, pSparse9k.ms_nope_scout,
-                   pSparse9k.ms_attn, pSparse9k.ms_out_proj, pSparse9k.ms_norm2, pSparse9k.ms_ffn_swiglu);
-            printf("  Attention Speedup (Dense->NoPE-32) : %.2fx (%.1f ms -> %.1f ms)\n",
-                   pDense9k.ms_attn / pSparse9k.ms_attn, pDense9k.ms_attn, pSparse9k.ms_attn);
+                   pSparse9k.ms_attn, pSparse9k.ms_attn_gpu, pSparse9k.ms_attn_amx, pSparse9k.ms_attn_ane,
+                   pSparse9k.attn_gpu_heads, H3_NUM_HEADS - pSparse9k.attn_gpu_heads - pSparse9k.attn_ane_heads, pSparse9k.attn_ane_heads,
+                   pSparse9k.ms_out_proj, pSparse9k.ms_norm2, pSparse9k.ms_ffn_swiglu);
+            printf("  Attention Speedup (Dense->3WayEAR) : %.2fx (%.1f ms -> %.1f ms) | 3-Way vs 2-Way Sparse: %.2fx (%.1f -> %.1f ms)\n",
+                   pDense9k.ms_attn / pSparse9k.ms_attn, pDense9k.ms_attn, pSparse9k.ms_attn,
+                   pSparse2Way.ms_attn / pSparse9k.ms_attn, pSparse2Way.ms_attn, pSparse9k.ms_attn);
             printf("  Tri vs Dual Parity (50.9M scalars) : max_diff=%.2e rel_l2=%.2e | rms=%.3f NaN=%d\n",
                    max_tri_diff, tri_rel_l2, rms_out, bad_vals);
             printf("  Peak Engine Scratch RAM            : %.1f MiB\n",
@@ -647,8 +678,8 @@ int main(int argc, const char **argv) {
             id<MTLCommandQueue> qs = [dev newCommandQueue];
             const float pb_log2e = 0.35f * 1.4426950408889634f;
             struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
-                     uint32_t pk0, pk1, pqe; float pbl; } fp = {
-                S_sp, H_sp, C_sp, K_sp, inv_sd, 0.0f, PIN_sp, 0u, out_sc, 400u, 460u, PIN_sp, pb_log2e
+                     uint32_t pk0, pk1, pqe; float pbl; uint32_t q_off; } fp = {
+                S_sp, H_sp, C_sp, K_sp, inv_sd, 0.0f, PIN_sp, 0u, out_sc, 400u, 460u, PIN_sp, pb_log2e, 0u
             };
             id<MTLCommandBuffer> cb = [qs commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -776,11 +807,11 @@ int main(int argc, const char **argv) {
             h3_nope32_scout_amx((const __fp16 *)eQNp.contents, (const __fp16 *)eKNp.contents, (__fp16 *)eScS.contents, (uint16_t *)eIdxD.contents, H_e, C_e, R_e, P_e, K_e, 8);
 
             struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
-                     uint32_t pk0, pk1, pqe; float pbl; } fpd = { S_e, H_e, C_e, 0u, inv_sd, 0.0f, P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f };
+                     uint32_t pk0, pk1, pqe; float pbl; uint32_t q_off; } fpd = { S_e, H_e, C_e, 0u, inv_sd, 0.0f, P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f, 0u };
             struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
-                     uint32_t pk0, pk1, pqe; float pbl; } fpe = { S_e, H_e, C_e, K_e, inv_sd, logf(64.0f), P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f };
+                     uint32_t pk0, pk1, pqe; float pbl; uint32_t q_off; } fpe = { S_e, H_e, C_e, K_e, inv_sd, logf(64.0f), P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f, 0u };
             struct { uint32_t seq_len, num_heads, num_cubes, topk_cubes; float inv_sd, log_c; uint32_t pin_tok, h_off; float out_sc;
-                     uint32_t pk0, pk1, pqe; float pbl; } fpdr= { S_e, H_e, C_e, K_e, inv_sd, 0.0f, P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f };
+                     uint32_t pk0, pk1, pqe; float pbl; uint32_t q_off; } fpdr= { S_e, H_e, C_e, K_e, inv_sd, 0.0f, P_e * 64u, 0u, out_sc, 0u, 0u, 0u, 0.0f, 0u };
 
             cb = [qs commandBuffer]; enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pDen];

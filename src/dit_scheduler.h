@@ -106,16 +106,29 @@ void h3_pyramid_downsample_2x2(const float *x_full, float *x_coarse,
                                uint32_t T, uint32_t H, uint32_t W, uint32_t C);
 void h3_pyramid_upsample_renoise(const float *x0_coarse, const float *eps_full, float *x_next_full,
                                  uint32_t T, uint32_t H, uint32_t W, uint32_t C, float sigma_next);
+void h3_pyramid_upsample_renoise_tapered(const float *x0_coarse, const float *eps_full, float *x_next_full,
+                                         uint32_t T, uint32_t H, uint32_t W, uint32_t C,
+                                         float sigma_next, float taper);
 
-// Modality-Asymmetric Taylor-Hermite Cache operations
+// Modality-Asymmetric Taylor-Hermite Cache + Active-Set Sparse Token Flow operations
 void  h3_taylor_cache_init(H3TaylorCache *tc, uint32_t seq_len);
 void  h3_taylor_cache_free(H3TaylorCache *tc);
 float h3_taylor_measure_drift(H3TaylorCache *tc, const float *h_after_b7, uint32_t num_video);
 void  h3_taylor_record_stage(H3TaylorCache *tc, uint32_t stage_idx,
                              const float *h_in, const float *h_out);
-void  h3_taylor_advance_step(H3TaylorCache *tc, float sigma_cur);
+void  h3_taylor_advance_step(H3TaylorCache *tc, float u_cur);
 void  h3_taylor_apply_video_extrap(const H3TaylorCache *tc, uint32_t stage_idx,
-                                   float sigma_cur, float *h_io, uint32_t num_video);
+                                   float u_cur, float *h_io, uint32_t num_video);
+void  h3_taylor_apply_video_extrap_ex(const H3TaylorCache *tc, uint32_t stage_idx,
+                                      float u_cur, float damping,
+                                      const uint8_t *skip_mask,
+                                      float *h_io, uint32_t num_video);
+// Snapshot 64-ch fingerprint of h_after_b7 on record steps, and rank top-n_active highest-drift
+// video tokens (sorted ascending for Morton locality) on reuse steps!
+void  h3_taylor_snapshot_b7(H3TaylorCache *tc, const float *h_after_b7, uint32_t num_video);
+uint32_t h3_taylor_select_active_tokens(const H3TaylorCache *tc, const float *h_after_b7,
+                                        uint32_t num_video, uint32_t n_active,
+                                        uint32_t *out_indices, uint8_t *out_active_mask);
 
 #ifdef __cplusplus
 }

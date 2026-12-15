@@ -423,7 +423,10 @@ static void print_usage(const char *prog) {
     printf("  --out-rgb <path>   Write final [F, H_px, W_px, 3] uint8 RGB ('-' for stdout)\n");
     printf("  --out-raw <path>   Write raw FP32 _decode_clip output [1, 3, T*4, H_px, W_px] (parity test)\n");
     printf("  --no-ane           Disable Direct ANE (GPU + Dual-AMX fallback)\n");
-    printf("  --max-batch <N>    Max tiles per super-batch [default: 6]\n");
+    printf("  --max-batch <N>    Max tiles per super-batch [default: 7]\n");
+    printf("  --tile-h <H>       Spatial tile height in pixels [default: 256]\n");
+    printf("  --tile-w <W>       Spatial tile width in pixels [default: 256]\n");
+    printf("  --tile-ov <O>      Spatial tile overlap in pixels [default: 64]\n");
 }
 
 int main(int argc, const char **argv) {
@@ -436,22 +439,29 @@ int main(int argc, const char **argv) {
         const char *out_raw   = NULL;
         uint32_t T_lat = 0u, H_lat = 0u, W_lat = 0u;
         uint32_t max_batch = 7u;
+        uint32_t tile_h_px = 256u, tile_w_px = 256u, tile_ov_px = 64u;
         BOOL enable_ane = YES;
 
         for (int i = 3; i < argc; ++i) {
-            if      (strcmp(argv[i], "--latents") == 0   && i + 1 < argc) lat_path  = argv[++i];
-            else if (strcmp(argv[i], "--out-rgb") == 0   && i + 1 < argc) out_rgb   = argv[++i];
-            else if (strcmp(argv[i], "--out-raw") == 0   && i + 1 < argc) out_raw   = argv[++i];
-            else if (strcmp(argv[i], "--t-lat") == 0     && i + 1 < argc) T_lat     = (uint32_t)atoi(argv[++i]);
-            else if (strcmp(argv[i], "--h-lat") == 0     && i + 1 < argc) H_lat     = (uint32_t)atoi(argv[++i]);
-            else if (strcmp(argv[i], "--w-lat") == 0     && i + 1 < argc) W_lat     = (uint32_t)atoi(argv[++i]);
-            else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) max_batch = (uint32_t)atoi(argv[++i]);
+            if      (strcmp(argv[i], "--latents") == 0   && i + 1 < argc) lat_path   = argv[++i];
+            else if (strcmp(argv[i], "--out-rgb") == 0   && i + 1 < argc) out_rgb    = argv[++i];
+            else if (strcmp(argv[i], "--out-raw") == 0   && i + 1 < argc) out_raw    = argv[++i];
+            else if (strcmp(argv[i], "--t-lat") == 0     && i + 1 < argc) T_lat      = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--h-lat") == 0     && i + 1 < argc) H_lat      = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--w-lat") == 0     && i + 1 < argc) W_lat      = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) max_batch  = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--tile-h") == 0    && i + 1 < argc) tile_h_px  = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--tile-w") == 0    && i + 1 < argc) tile_w_px  = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--tile-ov") == 0   && i + 1 < argc) tile_ov_px = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--no-ane") == 0)                    enable_ane = NO;
         }
         if (!lat_path || T_lat == 0u || H_lat == 0u || W_lat == 0u || (!out_rgb && !out_raw)) {
             print_usage(argv[0]);
             return 1;
         }
+        if (tile_h_px < 64u) tile_h_px = 256u;
+        if (tile_w_px < 64u) tile_w_px = 256u;
+        if (tile_ov_px >= tile_h_px || tile_ov_px >= tile_w_px) tile_ov_px = 64u;
 
         const double t_all0 = h3_now_sec();
 
@@ -567,8 +577,8 @@ int main(int argc, const char **argv) {
         const uint32_t H_px = H_lat * VAE_SPATIAL_R;
         const uint32_t W_px = W_lat * VAE_SPATIAL_R;
         std::vector<uint32_t> y_idx, y_len, y_ov, x_idx, x_len, x_ov;
-        split_tiles(H_px, 256u, 64u, y_idx, y_len, y_ov);
-        split_tiles(W_px, 256u, 64u, x_idx, x_len, x_ov);
+        split_tiles(H_px, tile_h_px, tile_ov_px, y_idx, y_len, y_ov);
+        split_tiles(W_px, tile_w_px, tile_ov_px, x_idx, x_len, x_ov);
         const uint32_t nTy = (uint32_t)y_idx.size();
         const uint32_t nTx = (uint32_t)x_idx.size();
         const uint32_t tilesPerClip = nTy * nTx;
@@ -608,10 +618,11 @@ int main(int argc, const char **argv) {
         id<MTLComputePipelineState> psoQkRope     = load_pso(dev, lib, "vae_qk_norm_rope_hm");
         id<MTLComputePipelineState> psoAttnD64    = load_pso(dev, lib, "vae_flash_attn_d64");
         id<MTLComputePipelineState> psoSwiGlu     = load_pso(dev, lib, "vae_swiglu_bfp_dual");
-        id<MTLComputePipelineState> psoScaledAdd  = load_pso(dev, lib, "vae_scaled_res_add_bfp");
+        id<MTLComputePipelineState> psoScaledAdd2 = load_pso(dev, lib, "vae_scaled_res_add2_bfp");
         id<MTLComputePipelineState> psoFinalLN    = load_pso(dev, lib, "vae_final_layernorm");
         id<MTLComputePipelineState> psoPackAmx    = load_pso(dev, lib, "h3_pack_rows_for_amx");
         id<MTLComputePipelineState> psoAnePackXD  = load_pso(dev, lib, "h3_ane_pack_x_dual");
+        id<MTLComputePipelineState> psoAnePackX1  = load_pso(dev, lib, "h3_ane_pack_x_tiled");
         id<MTLComputePipelineState> psoAneUnpackY = load_pso(dev, lib, "h3_ane_unpack_y");
 
         // Compile ONE single universal ANE kernel for K=2048 (2x1024), OC=2048 + D=64 VAE Attn!
@@ -650,11 +661,11 @@ int main(int argc, const char **argv) {
                     aneOut[s] = [dev newBufferWithBytesNoCopy:ob length:osz options:MTLResourceStorageModeShared deallocator:nil];
                 }
             }
-            // Compile tiny (~200 ms, 2.2 MB SRAM) Tri-Silicon D=64 VAE Attention kernel on ANE!
+            // Compile tiny (~220 ms, <=1.86 MB SRAM!) Tri-Silicon D=64 VAE Attention kernel on ANE!
+            // Keep score matrix [bq, sPad] fp16 <= ~1.9 MB so it stays inside M1 ANE's 2 MB SRAM!
             if (S_tile >= 512u && S_tile <= 4096u) {
                 uint32_t sPad = ((S_tile + 31u) / 32u) * 32u;
-                uint32_t bq = ((sPad + 2u) / 3u + 31u) / 32u * 32u;
-                if (bq < 256u) bq = 256u;
+                uint32_t bq = (sPad <= 2048u) ? 512u : ((sPad <= 3072u) ? 256u : 192u);
                 aneAttnKern = h3_ane_compile_dyn_attn_ex(VAE_HEAD_DIM, sPad, bq, 1u, 0,
                                                          1.0f / sqrtf((float)VAE_HEAD_DIM), 1.0f);
             }
@@ -672,12 +683,13 @@ int main(int argc, const char **argv) {
         id<MTLBuffer> bufQ        = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufK        = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufV        = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufQhm      = [dev newBufferWithLength:(size_t)B_max * S_tile * VAE_DIM * 2u options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufKhm      = [dev newBufferWithLength:(size_t)B_max * S_tile * VAE_DIM * 2u options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufVhm      = [dev newBufferWithLength:(size_t)B_max * S_tile * VAE_DIM * 2u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufQhm      = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufKhm      = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufVhm      = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufActRow   = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufActAmx   = [dev newBufferWithLength:(size_t)M_batch_max * VAE_DIM * 2u options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufRowExp   = [dev newBufferWithLength:(size_t)M_batch_max options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufRowExp2  = [dev newBufferWithLength:(size_t)M_batch_max options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufZero2k   = [dev newBufferWithLength:(size_t)VAE_DIM * 4u options:MTLResourceStorageModeShared];
         memset(bufZero2k.contents, 0, bufZero2k.length);
 
@@ -736,6 +748,16 @@ int main(int argc, const char **argv) {
             [enc dispatchThreadgroups:MTLSizeMake(aneSeq / 32u, VAE_DIM / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         };
 
+        auto encodePackAneX1 = [&](id<MTLComputeCommandEncoder> enc, id<MTLBuffer> xRow, uint32_t mGpu, BOOL useAne) {
+            if (!useAne) return;
+            struct AneBridgeParamsHost bp = { 1024u, 2u, VAE_DIM, aneSeq, VAE_DIM, 0u };
+            [enc setComputePipelineState:psoAnePackX1];
+            [enc setBuffer:xRow     offset:(size_t)mGpu * VAE_DIM * 2u atIndex:0];
+            [enc setBuffer:aneIn[0] offset:0                           atIndex:1];
+            [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(aneSeq / 32u, VAE_DIM / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        };
+
         auto encodeUnpackY = [&](id<MTLComputeCommandEncoder> enc, int slot, id<MTLBuffer> outBuf, uint32_t mGpu) {
             struct AneBridgeParamsHost yp = { 1024u, 2u, VAE_DIM, aneSeq, VAE_DIM, 0u };
             [enc setComputePipelineState:psoAneUnpackY];
@@ -746,8 +768,8 @@ int main(int argc, const char **argv) {
         };
 
         float linGpuFrac = 0.44f;
-        float attnGpuFrac = 0.36f;
-        float attnAneFrac = aneAttnKern ? 0.22f : 0.0f;
+        float attnGpuFrac = 0.34f;
+        float attnAneFrac = aneAttnKern ? 0.30f : 0.0f;
         double sum_lin_g = 0.0, sum_lin_a = 0.0, sum_lin_n = 0.0, sum_attn_ms = 0.0;
 
         auto runSlabBatch = [&](id<MTLBuffer> blkBuf, const VaeSlabJob *slabs, uint32_t nSlabs,
@@ -1076,7 +1098,7 @@ int main(int argc, const char **argv) {
                         if (rN > 0.0) {
                             attnAneFrac = 0.6f * attnAneFrac + 0.4f * (float)(rN / rT);
                             if (attnAneFrac < 0.08f) attnAneFrac = 0.08f;
-                            if (attnAneFrac > 0.40f) attnAneFrac = 0.40f;
+                            if (attnAneFrac > 0.50f) attnAneFrac = 0.50f;
                         }
                     }
                 }
@@ -1096,7 +1118,7 @@ int main(int argc, const char **argv) {
                         [enc dispatchThreads:MTLSizeMake(VAE_DIM / 4u, mAmx, 1)
                        threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
                     }
-                    encodePackAneX(enc, bufQ, mGpu, useAne);
+                    encodePackAneX1(enc, bufQ, mGpu, useAne);
                     encodePackW(enc, curBlk, &outSlab, 0, useAne);
                     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 }
@@ -1126,68 +1148,103 @@ int main(int argc, const char **argv) {
                     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 }
 
-                // 7. 4x2048 Column-Slab SwiGLU FFN on Tri-Silicon!
-                //    ff.net.0.proj[0..8191] = up, [8192..16383] = gate; SwiGLU = up * silu(gate)!
-                for (uint32_t s = 0; s < 4u; ++s) {
-                    const size_t upWOff   = BL.off_ff_proj_w + (size_t)s * VAE_DIM * VAE_DIM * 2ULL;
-                    const size_t gateWOff = BL.off_ff_proj_w + (size_t)(4u + s) * VAE_DIM * VAE_DIM * 2ULL;
-                    const size_t upBOff   = BL.off_ff_proj_b + (size_t)s * VAE_DIM * 2ULL;
-                    const size_t gateBOff = BL.off_ff_proj_b + (size_t)(4u + s) * VAE_DIM * 2ULL;
+                // 7. Pipelined 2x4096 Column-Slab SwiGLU FFN on Tri-Silicon!
+                //    Reuses idle bufQhm/bufKhm/bufVhm (0 extra RAM!): halves bufNormRow ANE packs (4->2),
+                //    halves FP32 bufH residual traffic (4->2), and doubles continuous ff_proj batch (2->4 slabs)!
+                for (uint32_t h_i = 0; h_i < 2u; ++h_i) {
+                    const uint32_t s0 = h_i * 2u;
+                    const uint32_t s1 = s0 + 1u;
+                    const size_t up0W   = BL.off_ff_proj_w + (size_t)s0 * VAE_DIM * VAE_DIM * 2ULL;
+                    const size_t gt0W   = BL.off_ff_proj_w + (size_t)(4u + s0) * VAE_DIM * VAE_DIM * 2ULL;
+                    const size_t up1W   = BL.off_ff_proj_w + (size_t)s1 * VAE_DIM * VAE_DIM * 2ULL;
+                    const size_t gt1W   = BL.off_ff_proj_w + (size_t)(4u + s1) * VAE_DIM * VAE_DIM * 2ULL;
+                    const size_t up0B   = BL.off_ff_proj_b + (size_t)s0 * VAE_DIM * 2ULL;
+                    const size_t gt0B   = BL.off_ff_proj_b + (size_t)(4u + s0) * VAE_DIM * 2ULL;
+                    const size_t up1B   = BL.off_ff_proj_b + (size_t)s1 * VAE_DIM * 2ULL;
+                    const size_t gt1B   = BL.off_ff_proj_b + (size_t)(4u + s1) * VAE_DIM * 2ULL;
 
-                    VaeSlabJob ugSlabs[2] = {
-                        { upWOff,   VAE_DIM, 0u, bufQ },
-                        { gateWOff, VAE_DIM, 0u, bufK },
+                    VaeSlabJob ugSlabs[4] = {
+                        { up0W, VAE_DIM, 0u, bufQ   },
+                        { gt0W, VAE_DIM, 0u, bufK   },
+                        { up1W, VAE_DIM, 0u, bufQhm },
+                        { gt1W, VAE_DIM, 0u, bufKhm },
                     };
-                    VaeSlabJob dnSlab = { BL.off_ff_down_w, VAE_FFN_DIM, s * VAE_DIM, bufV };
+                    VaeSlabJob dn0Slab = { BL.off_ff_down_w, VAE_FFN_DIM, s0 * VAE_DIM, bufV   };
+                    VaeSlabJob dn1Slab = { BL.off_ff_down_w, VAE_FFN_DIM, s1 * VAE_DIM, bufVhm };
 
-                    // Note: bufNormRow was packed into aneIn on Norm2, and overwritten by ff_down on s>0 ->
-                    // so re-pack bufNormRow into aneIn on s > 0 (fused into prev ScaledAdd CB!)
                     int ugSlot = 0;
-                    BOOL ugPend = runSlabBatch(curBlk, ugSlabs, 2u, bufNormRow, (const __fp16 *)bufNormAmx.contents,
+                    BOOL ugPend = runSlabBatch(curBlk, ugSlabs, 4u, bufNormRow, (const __fp16 *)bufNormAmx.contents,
                                                M_pad, mGpu, mAne, useAne, YES, YES, &ugSlot);
 
-                    // Fused Bridge: Unpack(gate) -> BFP SwiGLU(up*silu(gate)) -> PackAneX(Act) -> PackW(down_s)!
+                    // Bridge 0: Unpack(gate1) -> SwiGLU(s0) -> PackAneX(Act0) -> PackW(down0)!
                     {
                         struct VaeSwiGluParamsHost sp = { M_pad, VAE_DIM, mRowEnd };
                         id<MTLCommandBuffer> cb = [queue commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        if (ugPend) encodeUnpackY(enc, ugSlot, bufK, mGpu);
+                        if (ugPend) encodeUnpackY(enc, ugSlot, bufKhm, mGpu);
                         [enc setComputePipelineState:psoSwiGlu];
-                        [enc setBuffer:bufQ      offset:0        atIndex:0];
-                        [enc setBuffer:bufK      offset:0        atIndex:1];
-                        [enc setBuffer:curBlk    offset:upBOff   atIndex:2];
-                        [enc setBuffer:curBlk    offset:gateBOff atIndex:3];
-                        [enc setBuffer:bufActRow offset:0        atIndex:4];
-                        [enc setBuffer:bufActAmx offset:0        atIndex:5];
-                        [enc setBuffer:bufRowExp offset:0        atIndex:6];
+                        [enc setBuffer:bufQ      offset:0      atIndex:0];
+                        [enc setBuffer:bufK      offset:0      atIndex:1];
+                        [enc setBuffer:curBlk    offset:up0B   atIndex:2];
+                        [enc setBuffer:curBlk    offset:gt0B   atIndex:3];
+                        [enc setBuffer:bufActRow offset:0      atIndex:4];
+                        [enc setBuffer:bufActAmx offset:0      atIndex:5];
+                        [enc setBuffer:bufRowExp offset:0      atIndex:6];
                         [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        encodePackAneX(enc, bufActRow, mGpu, useAne);
-                        encodePackW(enc, curBlk, &dnSlab, 0, useAne);
+                        encodePackAneX1(enc, bufActRow, mGpu, useAne);
+                        encodePackW(enc, curBlk, &dn0Slab, 0, useAne);
                         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                     }
 
-                    int dnSlot = 0;
-                    BOOL dnPend = runSlabBatch(curBlk, &dnSlab, 1u, bufActRow, (const __fp16 *)bufActAmx.contents,
-                                               M_pad, mGpu, mAne, useAne, YES, YES, &dnSlot);
+                    int dn0Slot = 0;
+                    BOOL dn0Pend = runSlabBatch(curBlk, &dn0Slab, 1u, bufActRow, (const __fp16 *)bufActAmx.contents,
+                                                M_pad, mGpu, mAne, useAne, YES, YES, &dn0Slot);
 
-                    // Fused Epilogue: Unpack(down_s) -> FP32 Residual2 Add -> Re-pack Norm2 X & Prime next up_{s+1}!
+                    // Bridge 1: Unpack(down0) -> SwiGLU(s1) -> PackAneX(Act1) -> PackW(down1)!
                     {
-                        struct VaeAddParamsHost ap = { M_pad, VAE_DIM, (s == 0u) ? 1u : 0u };
+                        struct VaeSwiGluParamsHost sp = { M_pad, VAE_DIM, mRowEnd };
                         id<MTLCommandBuffer> cb = [queue commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        if (dnPend) encodeUnpackY(enc, dnSlot, bufV, mGpu);
-                        [enc setComputePipelineState:psoScaledAdd];
-                        [enc setBuffer:bufH      offset:0              atIndex:0];
-                        [enc setBuffer:bufV      offset:0              atIndex:1];
-                        [enc setBuffer:curBlk    offset:BL.off_ff_down_b atIndex:2];
-                        [enc setBuffer:curBlk    offset:BL.off_scale2  atIndex:3];
-                        [enc setBuffer:bufRowExp offset:0              atIndex:4];
-                        [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                        if (dn0Pend) encodeUnpackY(enc, dn0Slot, bufV, mGpu);
+                        [enc setComputePipelineState:psoSwiGlu];
+                        [enc setBuffer:bufQhm     offset:0      atIndex:0];
+                        [enc setBuffer:bufKhm     offset:0      atIndex:1];
+                        [enc setBuffer:curBlk     offset:up1B   atIndex:2];
+                        [enc setBuffer:curBlk     offset:gt1B   atIndex:3];
+                        [enc setBuffer:bufActRow  offset:0      atIndex:4];
+                        [enc setBuffer:bufActAmx  offset:0      atIndex:5];
+                        [enc setBuffer:bufRowExp2 offset:0      atIndex:6];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(M_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        encodePackAneX1(enc, bufActRow, mGpu, useAne);
+                        encodePackW(enc, curBlk, &dn1Slab, 0, useAne);
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    }
+
+                    int dn1Slot = 0;
+                    BOOL dn1Pend = runSlabBatch(curBlk, &dn1Slab, 1u, bufActRow, (const __fp16 *)bufActAmx.contents,
+                                                M_pad, mGpu, mAne, useAne, YES, YES, &dn1Slot);
+
+                    // Fused Dual-Slab Epilogue: Unpack(down1) -> FP32 Residual2 Add (down0 + down1) -> Prime half 1!
+                    {
+                        struct VaeAddParamsHost ap = { M_pad, VAE_DIM, (h_i == 0u) ? 1u : 0u };
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        if (dn1Pend) encodeUnpackY(enc, dn1Slot, bufVhm, mGpu);
+                        [enc setComputePipelineState:psoScaledAdd2];
+                        [enc setBuffer:bufH       offset:0              atIndex:0];
+                        [enc setBuffer:bufV       offset:0              atIndex:1];
+                        [enc setBuffer:bufVhm     offset:0              atIndex:2];
+                        [enc setBuffer:curBlk     offset:BL.off_ff_down_b atIndex:3];
+                        [enc setBuffer:curBlk     offset:BL.off_scale2  atIndex:4];
+                        [enc setBuffer:bufRowExp  offset:0              atIndex:5];
+                        [enc setBuffer:bufRowExp2 offset:0              atIndex:6];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:7];
                         [enc dispatchThreads:MTLSizeMake(VAE_DIM / 4u, M_pad, 1)
                        threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-                        if (s + 1u < 4u) {
-                            VaeSlabJob nxtUp = { BL.off_ff_proj_w + (size_t)(s + 1u) * VAE_DIM * VAE_DIM * 2ULL, VAE_DIM, 0u, bufQ };
+                        if (h_i == 0u) {
+                            VaeSlabJob nxtUp = { BL.off_ff_proj_w + (size_t)2u * VAE_DIM * VAE_DIM * 2ULL, VAE_DIM, 0u, bufQ };
                             encodePackAneX(enc, bufNormRow, mGpu, useAne);
                             encodePackW(enc, curBlk, &nxtUp, 0, useAne);
                         }

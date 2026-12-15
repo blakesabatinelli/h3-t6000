@@ -286,6 +286,13 @@ int main(int argc, const char **argv) {
                 { 128u, 9472u, 9412u, 2368u, 1u, "DiT S=9412/9472 BQ=2368 kvc=1" },
                 { 64u,  1824u, 1797u, 1824u, 1u, "VAE S=1797/1824 BQ=1824 kvc=1" },
                 { 64u,  1824u, 1797u, 608u,  1u, "VAE S=1797/1824 BQ=608  kvc=1" },
+                // Small query blocks: score tensor (BQ x S x 2 B) at or under the ~2 MB ANE working set
+                { 64u,  1824u, 1797u, 512u,  1u, "VAE S=1797/1824 BQ=512  kvc=1" },
+                { 64u,  1824u, 1797u, 96u,   1u, "VAE S=1797/1824 BQ=96   kvc=1" },
+                { 128u, 9472u, 9412u, 256u,  1u, "DiT S=9412/9472 BQ=256  kvc=1" },
+                { 128u, 9472u, 9412u, 128u,  1u, "DiT S=9412/9472 BQ=128  kvc=1" },
+                { 128u, 9472u, 9412u, 96u,   1u, "DiT S=9412/9472 BQ=96   kvc=1" },
+                { 128u, 9472u, 9412u, 64u,   1u, "DiT S=9412/9472 BQ=64   kvc=1" },
             };
             const int nac = (int)(sizeof(acfgs) / sizeof(acfgs[0]));
             for (int ci = 0; ci < nac; ++ci) {
@@ -381,6 +388,196 @@ int main(int argc, const char **argv) {
                 free(Q); free(K); free(V); free(O);
                 h3_ane_destroy(ak);
             }
+        }
+
+        // ====================================================================
+        // PART 5: DIRECT ANE GATHERED SVG-EAR SPARSE ATTENTION SPIKE!
+        //   Wakes up Direct ANE on all 46 sparse DiT blocks (G=4 super-cube + centroid compensation)!
+        // ====================================================================
+        printf("\n[5/5] DIRECT ANE GATHERED SVG-EAR SPARSE ATTENTION SPIKE (S=9408, Centroids + PromptGain)\n");
+        {
+            const uint32_t D = 128u, validS = 9400u, H = 2u;
+            const uint32_t real_cubes = (validS + 63u) / 64u; // 147
+            const uint32_t pad_cubes  = ((real_cubes + 63u) / 64u) * 64u; // 192
+            const uint32_t pin_cubes  = 8880u / 64u; // 138 video cubes
+            const uint32_t pk0 = 9294u, pk1 = 9395u, pqe = 8880u;
+            const float inv_sd = 1.0f / sqrtf((float)D);
+            const float out_sc = 1.0f / 64.0f;
+            const float p_gain = 0.25f;
+
+            __fp16 *Q    = (__fp16 *)h3_alloc_aligned(64, (size_t)H * validS * D * 2u);
+            __fp16 *K    = (__fp16 *)h3_alloc_aligned(64, (size_t)H * validS * D * 2u);
+            __fp16 *V    = (__fp16 *)h3_alloc_aligned(64, (size_t)H * validS * D * 2u);
+            __fp16 *Ksum = (__fp16 *)h3_alloc_aligned(64, (size_t)H * pad_cubes * D * 2u);
+            __fp16 *Vsum = (__fp16 *)h3_alloc_aligned(64, (size_t)H * pad_cubes * D * 2u);
+            float  *ear  = (float  *)h3_alloc_aligned(64, (size_t)H * pad_cubes * pad_cubes * sizeof(float));
+            __fp16 *O    = (__fp16 *)h3_alloc_aligned(64, (size_t)validS * H * D * 2u);
+            memset(Ksum, 0, (size_t)H * pad_cubes * D * 2u);
+            memset(Vsum, 0, (size_t)H * pad_cubes * D * 2u);
+
+            uint64_t rng = 0x55AA1234ULL;
+            for (uint32_t h = 0; h < H; ++h) {
+                for (uint32_t s = 0; s < validS; ++s) {
+                    uint32_t grp = s / 64u;
+                    uint64_t grng = 0x20000ULL * (h + 1u) + grp * 7919ULL;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        float base = h3_rand_uniform(&grng, -1.0f, 1.0f);
+                        Q[((size_t)h * validS + s) * D + d] = (__fp16)(base + h3_rand_uniform(&rng, -0.35f, 0.35f));
+                        K[((size_t)h * validS + s) * D + d] = (__fp16)(base + h3_rand_uniform(&rng, -0.35f, 0.35f));
+                        V[((size_t)h * validS + s) * D + d] = (__fp16)(h3_rand_uniform(&rng, -4.0f, 4.0f));
+                    }
+                }
+                for (uint32_t c = 0; c < pin_cubes; ++c) {
+                    for (uint32_t d = 0; d < D; ++d) {
+                        float ks = 0.0f, vs = 0.0f;
+                        for (uint32_t j = 0; j < 64u; ++j) {
+                            ks += (float)K[((size_t)h * validS + c * 64u + j) * D + d];
+                            vs += (float)V[((size_t)h * validS + c * 64u + j) * D + d];
+                        }
+                        Ksum[((size_t)h * pad_cubes + c) * D + d] = (__fp16)(ks / 64.0f);
+                        Vsum[((size_t)h * pad_cubes + c) * D + d] = (__fp16)(vs / 64.0f);
+                    }
+                }
+                for (uint32_t qc = 0; qc < pin_cubes; ++qc) {
+                    for (uint32_t kc = 0; kc < pin_cubes; ++kc) {
+                        float dist = fabsf((float)qc - (float)kc);
+                        ear[((size_t)h * pad_cubes + qc) * pad_cubes + kc] = 10.0f - 0.15f * dist + h3_rand_uniform(&rng, -1.0f, 1.0f);
+                    }
+                }
+            }
+
+            typedef struct { uint32_t bq; uint32_t keff; uint32_t topk; uint32_t bsc; int use4d; const char *label; } SpCfg;
+            SpCfg scfgs[] = {
+                { 256u,  3232u, 48u, 4u, 0, "G=4  K=48 keff=3232 B=4 (55MB)" },
+                { 768u,  3744u, 56u, 2u, 0, "G=12 K=56 keff=3744 B=2 (22MB)" },
+                { 768u,  3744u, 56u, 3u, 0, "G=12 K=56 keff=3744 B=3 (22MB)" },
+                { 768u,  3744u, 56u, 4u, 0, "G=12 K=56 keff=3744 B=4 (22MB)" },
+                { 1152u, 4000u, 60u, 2u, 0, "G=18 K=60 keff=4000 B=2 (16MB)" },
+                { 1536u, 4512u, 68u, 2u, 0, "G=24 K=68 keff=4512 B=2 (13MB)" },
+                { 1536u, 4512u, 68u, 3u, 0, "G=24 K=68 keff=4512 B=3 (13MB)" },
+                { 2240u, 5024u, 76u, 2u, 0, "G=35 K=76 keff=5024 B=2 (10MB)" },
+                { 2240u, 5024u, 76u, 4u, 0, "G=35 K=76 keff=5024 B=4 (10MB)" },
+            };
+            const int nsc = (int)(sizeof(scfgs) / sizeof(scfgs[0]));
+            for (int ci = 0; ci < nsc; ++ci) {
+                SpCfg c = scfgs[ci];
+                double tc0 = h3_now_sec();
+                H3AneKernel *sk = h3_ane_compile_dyn_sparse_attn(D, c.bq, c.keff, c.bsc, c.use4d, inv_sd, out_sc);
+                double cmp_ms = (h3_now_sec() - tc0) * 1e3;
+                if (!sk) {
+                    printf("  %-32s : COMPILE FAILED\n", c.label);
+                    continue;
+                }
+                int rc = h3_ane_run_attn_ear_heads(sk, Q, K, V, Ksum, Vsum, ear, O,
+                                                   validS, H, pad_cubes, pin_cubes, c.topk,
+                                                   0u, H, pk0, pk1, pqe, p_gain);
+                if (rc != 0) {
+                    printf("  %-32s : EVAL FAILED\n", c.label);
+                    h3_ane_destroy(sk);
+                    continue;
+                }
+
+                // Verify exact FP64 SVG-EAR parity on 4 video query rows across both heads!
+                double sq_e = 0.0, sq_r = 0.0;
+                const uint32_t G = c.bq / 64u;
+                const uint32_t n_pinned = real_cubes - pin_cubes;
+                const uint32_t k_vid = c.topk - n_pinned;
+                uint32_t test_qs[4] = { 0u, 77u, 4096u, pin_cubes * 64u - 5u };
+                for (int ti = 0; ti < 4; ++ti) {
+                    uint32_t q = test_qs[ti];
+                    uint32_t h = (uint32_t)(ti & 1);
+                    uint32_t sc_idx = (q / 64u) / G;
+                    uint32_t q0_c = sc_idx * G;
+                    uint32_t q1_c = (q0_c + G <= pin_cubes) ? (q0_c + G) : pin_cubes;
+                    const float *eh = ear + (size_t)h * pad_cubes * pad_cubes;
+                    float max_e = -1e30f;
+                    for (uint32_t cc = q0_c; cc < q1_c; ++cc)
+                        for (uint32_t kc = 0; kc < pin_cubes; ++kc)
+                            if (eh[(size_t)cc * pad_cubes + kc] > max_e) max_e = eh[(size_t)cc * pad_cubes + kc];
+                    float agg[256] = {};
+                    for (uint32_t cc = q0_c; cc < q1_c; ++cc)
+                        for (uint32_t kc = 0; kc < pin_cubes; ++kc) {
+                            float diff = eh[(size_t)cc * pad_cubes + kc] - max_e;
+                            if (diff > -36.0f) agg[kc] += exp2f(diff);
+                        }
+                    for (uint32_t cc = q0_c; cc < q1_c; ++cc) agg[cc] = 1e30f;
+                    uint16_t ord[256];
+                    for (uint32_t kc = 0; kc < pin_cubes; ++kc) ord[kc] = (uint16_t)kc;
+                    for (uint32_t i = 0; i < k_vid; ++i) {
+                        uint32_t best = i;
+                        for (uint32_t j = i + 1u; j < pin_cubes; ++j)
+                            if (agg[ord[j]] > agg[ord[best]]) best = j;
+                        uint16_t tmp = ord[i]; ord[i] = ord[best]; ord[best] = tmp;
+                    }
+                    uint8_t sel_m[256] = {};
+                    for (uint32_t i = 0; i < k_vid; ++i) sel_m[ord[i]] = 1;
+
+                    // Compute exact FP64 softmax over selected exact tokens + unselected centroids
+                    const __fp16 *qh = Q + ((size_t)h * validS + q) * D;
+                    double *scs  = (double *)malloc(8192u * sizeof(double));
+                    double *vs_d = (double *)malloc(8192u * 128u * sizeof(double));
+                    uint32_t nk = 0;
+                    double smax = -1e30;
+                    for (uint32_t kc = 0; kc < real_cubes; ++kc) {
+                        if (kc < pin_cubes && !sel_m[kc]) continue;
+                        for (uint32_t j = 0; j < 64u; ++j) {
+                            uint32_t ka = kc * 64u + j;
+                            if (ka >= validS) break;
+                            const __fp16 *kh = K + ((size_t)h * validS + ka) * D;
+                            const __fp16 *vh = V + ((size_t)h * validS + ka) * D;
+                            double dot = 0.0;
+                            for (uint32_t d = 0; d < D; ++d) { dot += (double)(float)qh[d] * (double)(float)kh[d]; vs_d[(size_t)nk * 128u + d] = (double)(float)vh[d]; }
+                            double s = dot * (double)inv_sd;
+                            if (ka >= pk0 && ka < pk1) s += (double)p_gain;
+                            scs[nk] = s; if (s > smax) smax = s;
+                            nk++;
+                        }
+                    }
+                    for (uint32_t kc = 0; kc < pin_cubes; ++kc) {
+                        if (sel_m[kc]) continue;
+                        const __fp16 *kh = Ksum + ((size_t)h * pad_cubes + kc) * D;
+                        const __fp16 *vh = Vsum + ((size_t)h * pad_cubes + kc) * D;
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < D; ++d) { dot += (double)(float)qh[d] * (double)(float)kh[d]; vs_d[(size_t)nk * 128u + d] = (double)(float)vh[d]; }
+                        double s = dot * (double)inv_sd + log(64.0);
+                        scs[nk] = s; if (s > smax) smax = s;
+                        nk++;
+                    }
+                    double ssum = 0.0;
+                    for (uint32_t i = 0; i < nk; ++i) { scs[i] = exp(scs[i] - smax); ssum += scs[i]; }
+                    for (uint32_t d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (uint32_t i = 0; i < nk; ++i) acc += (scs[i] / ssum) * vs_d[(size_t)i * 128u + d];
+                        double ref = acc * (double)out_sc;
+                        double got = (double)(float)O[((size_t)q * H + h) * D + d];
+                        sq_e += (got - ref) * (got - ref);
+                        sq_r += ref * ref;
+                    }
+                    free(scs); free(vs_d);
+                }
+
+                // Benchmark full head time (transpose + route + gather + ANE eval + unpack) vs pure ANE eval!
+                const uint32_t n_sc_tot = (pin_cubes + G - 1u) / G;
+                const uint32_t n_calls  = (n_sc_tot + c.bsc - 1u) / c.bsc;
+                double ts[5], te[5];
+                for (int it = 0; it < 5; ++it) {
+                    double t0 = h3_now_sec();
+                    h3_ane_run_attn_ear_heads(sk, Q, K, V, Ksum, Vsum, ear, O,
+                                              validS, H, pad_cubes, pin_cubes, c.topk,
+                                              0u, H, pk0, pk1, pqe, p_gain);
+                    ts[it] = (h3_now_sec() - t0) / (double)H;
+                    double e0 = h3_now_sec();
+                    for (uint32_t call = 0; call < n_calls; ++call) h3_ane_eval_slot(sk, 0);
+                    te[it] = h3_now_sec() - e0;
+                }
+                double med = median_of(ts, 5);
+                double mede = median_of(te, 5);
+                double flops = 4.0 * (double)(n_calls * c.bsc) * (double)c.bq * (double)c.keff * (double)D;
+                printf("  %-32s : %6.2f ms/head (eval=%5.2f ms, gather=%.2f ms, %5.2f TFLOPS, cmp %4.0fms) | rel_l2=%.2e\n",
+                       c.label, med * 1e3, mede * 1e3, (med - mede) * 1e3, (flops / 1e12) / med, cmp_ms, sqrt(sq_e / (sq_r + 1e-18)));
+                h3_ane_destroy(sk);
+            }
+            free(Q); free(K); free(V); free(Ksum); free(Vsum); free(ear); free(O);
         }
 
         printf("\n========================================================================\n");

@@ -61,6 +61,30 @@ int h3_ane_run_attn_heads(H3AneKernel *k,
                           uint32_t prompt_k0, uint32_t prompt_k1, uint32_t prompt_q_end,
                           float prompt_gain);
 
+// Compile a reusable weight-free dynamic gathered SVG-EAR sparse attention MIL kernel on ANE:
+//   Processes `batch_sc` super-cubes per ANE dispatch, each with `bq` queries attending to
+//   `k_eff` gathered key/value tokens (selected exact cubes + pinned tokens + unselected centroids).
+//   Uses the same 2-coord D+2 augmentation to fold prompt_gain, centroid ln(cnt_c) bias, and masks.
+H3AneKernel *h3_ane_compile_dyn_sparse_attn(uint32_t head_dim, uint32_t bq,
+                                            uint32_t k_eff, uint32_t batch_sc,
+                                            int use_4d_batch,
+                                            float inv_sqrt_d, float out_scale);
+
+// Execute gathered SVG-EAR super-cube sparse attention for video tokens [0 .. pin_cubes*64)
+// on heads [h_begin .. h_end) using Direct ANE. Pinned audio/text/kf rows (>= pin_cubes*64)
+// are left untouched so GPU/AMX can run them 100% exact dense in <0.6 ms!
+int h3_ane_run_attn_ear_heads(H3AneKernel *k,
+                              const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                              const __fp16 *K_sum, const __fp16 *V_sum,
+                              const float *ear_scores,
+                              __fp16 *O_out,
+                              uint32_t validS, uint32_t num_heads,
+                              uint32_t pad_cubes, uint32_t pin_cubes,
+                              uint32_t topk_cubes,
+                              uint32_t h_begin, uint32_t h_end,
+                              uint32_t prompt_k0, uint32_t prompt_k1, uint32_t prompt_q_end,
+                              float prompt_gain);
+
 void h3_ane_destroy(H3AneKernel *k);
 
 #ifdef __cplusplus

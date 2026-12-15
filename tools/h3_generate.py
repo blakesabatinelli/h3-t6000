@@ -126,7 +126,12 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--no-ane", action="store_true", help="Fallback to Dual-Silicon GPU+AMX")
     ap.add_argument("--dense-attn", action="store_true", help="Force exact dense FlashAttention-2 on all 50 layers")
-    ap.add_argument("--sparse-pct", type=int, default=0, help="Override Full-128d Audio-Exact sparse percentage (0=auto)")
+    ap.add_argument("--sparse-pct", type=int, default=0, help="Override Tri-Silicon SVG-EAR sparse percentage (0=auto)")
+    ap.add_argument("--coarse-steps", type=int, default=-1, help="2x2 spectral coarse steps before handoff (-1=auto: 0 in A, 1 in B)")
+    ap.add_argument("--coarse-taper", type=float, default=1.0, help="Raised-cosine spectral handoff taper 0..1 (default 1.0)")
+    ap.add_argument("--reuse-end", type=int, default=-1, help="Middle-layer reuse end block 8..N (-1=auto: 0 in A, 31 in B; 0/31/43)")
+    ap.add_argument("--active-pct", type=int, default=0, help="Active-Set Token Flow: top-p%% drifting video tokens kept exact on reused layers (default 0)")
+    ap.add_argument("--taylor-damping", type=float, default=0.0, help="Canonical-u 1st-order Taylor damping on reused residuals (default 0.0)")
     ap.add_argument("--dit", type=str, default=None, help="Explicit path to .h3m1 file (W4 or W8)")
     ap.add_argument("--ode-beta", type=float, default=0.0, help="Frontier 1: IF-AB2-u curvature weight (0=Euler, 0.35..1.0=AB2)")
     ap.add_argument("--knot-gamma", type=float, default=1.0, help="Frontier 1: Variational knot exponent (1.0=uniform, 1.4=variational)")
@@ -203,8 +208,9 @@ def main():
         kf_images = []
         kf_anchors = []
         if args.first_frame or args.last_frame:
-            if args.mode != "A":
-                print("ERROR: --first-frame / --last-frame need --mode A", file=sys.stderr)
+            eff_coarse = args.coarse_steps if args.coarse_steps >= 0 else (1 if args.mode == "B" else 0)
+            if eff_coarse > 0:
+                print("ERROR: --first-frame / --last-frame cannot use coarse pyramid steps (use --mode A or --coarse-steps 0)", file=sys.stderr)
                 sys.exit(1)
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             from h3_keyframes import prepare_keyframe_latents
@@ -268,6 +274,11 @@ def main():
             "--mode", args.mode,
             "--seed", str(args.seed),
             "--sparse-pct", str(args.sparse_pct),
+            "--coarse-steps", str(args.coarse_steps),
+            "--coarse-taper", str(args.coarse_taper),
+            "--reuse-end", str(args.reuse_end),
+            "--active-pct", str(args.active_pct),
+            "--taylor-damping", str(args.taylor_damping),
             "--ode-beta", str(args.ode_beta),
             "--knot-gamma", str(args.knot_gamma),
             "--prompt-gain", str(args.prompt_gain),
