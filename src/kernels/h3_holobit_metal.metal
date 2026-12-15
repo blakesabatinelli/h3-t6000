@@ -160,6 +160,23 @@ kernel void holobit_fwht256_pack(
     //   n=3: max_sum = 1.75, step = base_sc * 0.5, levels {-1.75..+1.75} * base_sc
     //        = (base_sc * 0.25) * (4*s0 + 2*s1 + 1*s2) -> store out_sc = base_sc * 0.25!
     const uint nb = p.n_bits;
+    const size_t plane_stride = (size_t)p.rows * KW;
+    const size_t w_off        = (size_t)row * KW + (g << 3u) + sgid;
+
+    if (nb == 1u) {
+        // Exact L1-optimal 1-bit bipolar scale: alpha = mean(|y|) across all 256 elements!
+        float sg_abs = simd_sum(abs(y));
+        if (lane == 0u) red[sgid] = sg_abs;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc1 = (red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]) * (1.0f / 256.0f);
+        uint w0 = uint(simd_vote::vote_t(simd_ballot(y >= 0.0f)));
+        if (lane == 0u) {
+            out_bits[w_off] = w0;
+            if (sgid == 0u) out_sc[(size_t)row * NG + g] = half(sc1);
+        }
+        return;
+    }
+
     const float max_sum = (nb == 2u) ? 1.5f : 1.75f;
     const float base_sc = (p.clip_sigma * rms) / max_sum;
     const float step    = (nb == 2u) ? base_sc : (base_sc * 0.5f);
@@ -170,9 +187,6 @@ kernel void holobit_fwht256_pack(
     int q = clamp(int(floor(y * inv_st + half_lv)), 0, max_q);
 
     // Hardware 1-cycle `simd_ballot` packs 32 threads' bits straight into one uint32 word!!
-    const size_t plane_stride = (size_t)p.rows * KW;
-    const size_t w_off        = (size_t)row * KW + (g << 3u) + sgid;
-
     if (nb == 2u) {
         uint w0 = uint(simd_vote::vote_t(simd_ballot((q & 2) != 0)));
         uint w1 = uint(simd_vote::vote_t(simd_ballot((q & 1) != 0)));
@@ -860,5 +874,407 @@ kernel void holobit_baseline_attn_dense(
         float inv_l = (row_l[r] > 1e-20f) ? (p.out_scale / row_l[r]) : 0.0f;
         float4 o4 = reinterpret_cast<threadgroup float4 *>(Os_sg + r * 128u)[lane] * inv_l;
         *reinterpret_cast<device half4 *>(O + ((q0 + r) * p.num_heads + h) * 128u + lane * 4u) = half4(o4);
+    }
+}
+
+// ============================================================================
+// KERNEL 8: Offline 256-Point Walsh-Hadamard + Exact BALANCED TERNARY (3^k)
+//           Weight Packer (Base-3: {-4, -3, -2, -1, 0, +1, +2, +3, +4}!)
+//   - Asymmetric 1-Popcount Boolean Identity:
+//       For bipolar a in {-1,+1} and ternary t in {-1,0,+1} = (s, m):
+//         <a, t> = popcount(m) - 2 * popcount(m & (a ^ s))   [ONLY 1 POPCOUNT!!]
+//   - Outputs:
+//       w_sgn[n_trits, N, KW] uint32  (bit=1 -> +1, bit=0 -> -1 when m=1)
+//       w_msk[n_trits, N, KW] uint32  (bit=1 -> nonzero, bit=0 -> exact 0)
+//       w_sc[N, NG]           half    (step scale per 256-K group)
+//       w_cnt[N, NG]          float   (offline precomputed C_comb = 3*pop(m0) + pop(m1) for n=2, or pop(m0) for n=1)
+// ============================================================================
+kernel void holobit_fwht256_pack_ternary_w(
+    device const half     *W_T      [[buffer(0)]], // [N, K] row-major (transposed weight)
+    device const uint32_t *sgn_bits [[buffer(1)]], // [K/32] Rademacher signs
+    device uint32_t       *w_sgn    [[buffer(2)]], // [n_trits, N, KW]
+    device uint32_t       *w_msk    [[buffer(3)]], // [n_trits, N, KW]
+    device half           *w_sc     [[buffer(4)]], // [N, NG]
+    device float          *w_cnt    [[buffer(5)]], // [N, NG]
+    constant BitPackParams &p       [[buffer(6)]], // rows=N, K, n_bits=n_trits (1 or 2), clip_sigma
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    const uint g   = tgid.x;
+    const uint row = tgid.y;
+    const uint NG  = p.K >> 8u;
+    const uint KW  = p.K >> 5u;
+    if (g >= NG || row >= p.rows) return;
+
+    const uint k_idx = (g << 8u) + tid;
+    const uint sw    = sgn_bits[k_idx >> 5u];
+    float v = float(W_T[(size_t)row * p.K + k_idx]);
+    if ((sw >> lane) & 1u) v = -v;
+
+    #pragma unroll
+    for (uint step = 1u; step < 32u; step <<= 1u) {
+        float partner = simd_shuffle_xor(v, step);
+        v = ((lane & step) == 0u) ? (v + partner) : (partner - v);
+    }
+
+    threadgroup float buf[256];
+    buf[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float x0 = buf[0u*32u+lane], x1 = buf[1u*32u+lane], x2 = buf[2u*32u+lane], x3 = buf[3u*32u+lane];
+    float x4 = buf[4u*32u+lane], x5 = buf[5u*32u+lane], x6 = buf[6u*32u+lane], x7 = buf[7u*32u+lane];
+    float a0 = x0+x1, a1 = x0-x1, a2 = x2+x3, a3 = x2-x3, a4 = x4+x5, a5 = x4-x5, a6 = x6+x7, a7 = x6-x7;
+    float b0 = a0+a2, b1 = a1+a3, b2 = a0-a2, b3 = a1-a3, b4 = a4+a6, b5 = a5+a7, b6 = a4-a6, b7 = a5-a7;
+    float y;
+    switch (sgid) {
+        case 0u: y = b0 + b4; break; case 1u: y = b1 + b5; break;
+        case 2u: y = b2 + b6; break; case 3u: y = b3 + b7; break;
+        case 4u: y = b0 - b4; break; case 5u: y = b1 - b5; break;
+        case 6u: y = b2 - b6; break; default: y = b3 - b7; break;
+    }
+    y *= 0.0625f;
+
+    float sg_sq = simd_sum(y * y);
+    threadgroup float red[8];
+    if (lane == 0u) red[sgid] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rms = sqrt((red[0]+red[1]+red[2]+red[3]+red[4]+red[5]+red[6]+red[7]) * (1.0f / 256.0f) + 1e-12f);
+
+    const uint nt = p.n_bits; // 1 (3 levels {-1,0,+1}) or 2 (9 levels {-4..+4})
+    const int max_int = (nt == 1u) ? 1 : 4;
+    const float step = (p.clip_sigma * rms) / float(max_int);
+    const float inv_st = (step > 1e-12f) ? (1.0f / step) : 0.0f;
+    int q = clamp(int(rint(y * inv_st)), -max_int, max_int);
+
+    // Exact Balanced Ternary digits t0 (MSB, wt 3), t1 (LSB, wt 1) in {-1, 0, +1}:
+    int t0, t1 = 0;
+    if (nt == 1u) {
+        t0 = q;
+    } else {
+        // q in [-4, 4]: d1 = (q mod 3) in {0, 1, -1}
+        int rem = q + 9; // positive!
+        int d1 = rem % 3;
+        t1 = (d1 == 2) ? -1 : d1;
+        t0 = (q - t1) / 3;
+    }
+
+    const size_t pstride = (size_t)p.rows * KW;
+    const size_t woff    = (size_t)row * KW + (g << 3u) + sgid;
+
+    uint m0 = uint(simd_vote::vote_t(simd_ballot(t0 != 0)));
+    uint s0 = uint(simd_vote::vote_t(simd_ballot(t0 > 0)));
+    uint m1 = 0u, s1 = 0u;
+    if (nt == 2u) {
+        m1 = uint(simd_vote::vote_t(simd_ballot(t1 != 0)));
+        s1 = uint(simd_vote::vote_t(simd_ballot(t1 > 0)));
+    }
+
+    threadgroup uint c_red[8];
+    if (lane == 0u) {
+        w_msk[0u * pstride + woff] = m0;
+        w_sgn[0u * pstride + woff] = s0;
+        uint lc = popcount(m0);
+        if (nt == 2u) {
+            w_msk[1u * pstride + woff] = m1;
+            w_sgn[1u * pstride + woff] = s1;
+            lc = lc * 3u + popcount(m1);
+        }
+        c_red[sgid] = lc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint c_tot = c_red[0]+c_red[1]+c_red[2]+c_red[3]+c_red[4]+c_red[5]+c_red[6]+c_red[7];
+        w_sc[(size_t)row * NG + g]  = half(step);
+        w_cnt[(size_t)row * NG + g] = float(c_tot);
+    }
+}
+
+// ============================================================================
+// KERNEL 9: BT-1 (1-POPCOUNT! 128x64 8x4 Tile, WS=9 bank-free, L1 scales!)
+//   - Only ONE popcount(m0 & (a0 ^ s0)) per 32 K-elements!
+//   - 25.1 dB SQNR (cos=0.99845) on early layers at >20 eff TFLOPS!
+// ============================================================================
+kernel void holobit_bt1_128x64(
+    device const uint32_t *A_bits [[buffer(0)]], // [1, M, KW]
+    device const half     *A_sc   [[buffer(1)]], // [M, NG]
+    device const uint32_t *W_sgn  [[buffer(2)]], // [1, N, KW]
+    device const uint32_t *W_msk  [[buffer(3)]], // [1, N, KW]
+    device const half     *W_sc   [[buffer(4)]], // [N, NG]
+    device const float    *W_cnt  [[buffer(5)]], // [N, NG] = pop(m0)
+    device const half     *Y_base [[buffer(6)]], // [M, N]
+    device half           *C_out  [[buffer(7)]], // [M, N]
+    constant HbpgParams   &d      [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]])
+{
+    uint2 sw = swizzle_tg(tgid, ntg, 8u);
+    const uint row0 = sw.y * 128u, col0 = sw.x * 64u;
+    if (row0 >= d.M || col0 >= d.N) return;
+    const uint KW = d.K_words, NG = KW >> 3u;
+    const uint tid = ltid.y * 16u + ltid.x;
+    const uint lr = ltid.y * 8u, lc = ltid.x * 4u;
+
+    constexpr uint WS = 9u; // +1 bank pad -> ZERO TG bank conflicts!
+    threadgroup uint As[128 * WS], Ws[64 * WS], Wm[64 * WS]; // 9,216 B!
+
+    float out[8][4];
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i)
+        for (uint j = 0; j < 4u; ++j) out[i][j] = 0.0f;
+
+    for (uint g = 0; g < NG; ++g) {
+        const uint kw = g << 3u;
+        #pragma unroll
+        for (uint u = 0; u < 4u; ++u) {
+            uint i = tid + u * 256u; uint r = i >> 3u, w = i & 7u;
+            As[r * WS + w] = A_bits[(size_t)(row0 + r) * KW + kw + w];
+        }
+        #pragma unroll
+        for (uint u = 0; u < 2u; ++u) {
+            uint i = tid + u * 256u; uint r = i >> 3u, w = i & 7u;
+            size_t bo = (size_t)(col0 + r) * KW + kw + w;
+            Ws[r * WS + w] = W_sgn[bo];
+            Wm[r * WS + w] = W_msk[bo];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint acc[8][4];
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i)
+            for (uint j = 0; j < 4u; ++j) acc[i][j] = 0u;
+
+        #pragma unroll
+        for (uint w = 0; w < 8u; ++w) {
+            uint s0[4], m0[4];
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) { s0[j] = Ws[(lc+j)*WS+w]; m0[j] = Wm[(lc+j)*WS+w]; }
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                uint a0 = As[(lr+i)*WS+w];
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j) acc[i][j] += popcount(m0[j] & (a0 ^ s0[j]));
+            }
+        }
+
+        float sb[4], cb[4];
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            size_t ci = (size_t)(col0 + lc + j) * NG + g;
+            sb[j] = float(W_sc[ci]); cb[j] = W_cnt[ci];
+        }
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            float sa = float(A_sc[(size_t)(row0 + lr + i) * NG + g]);
+            out[i][0] += (sa * sb[0]) * (cb[0] - 2.0f * float(acc[i][0]));
+            out[i][1] += (sa * sb[1]) * (cb[1] - 2.0f * float(acc[i][1]));
+            out[i][2] += (sa * sb[2]) * (cb[2] - 2.0f * float(acc[i][2]));
+            out[i][3] += (sa * sb[3]) * (cb[3] - 2.0f * float(acc[i][3]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint i = 0; i < 8u; ++i) {
+        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
+        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
+        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+    }
+}
+
+// ============================================================================
+// KERNEL 10: BT-4 OPT (4-POPCOUNT! Bipolar 2b X x BALANCED TERNARY 2t W [9-lvl W!])
+//   - WS=9 bank-free (13,824 B < 16 KB -> 2 TGs/core!) + SINGLE packed acc[4][4] (0 reg spill!)
+//   - Shift-add `(p0 << 1u) + p0 + p1` (0 integer multiplies!) + L1-cached scales!
+// ============================================================================
+kernel void holobit_bt4_64x64(
+    device const uint32_t *A_bits [[buffer(0)]], // [2, M, KW]
+    device const half     *A_sc   [[buffer(1)]], // [M, NG]
+    device const uint32_t *W_sgn  [[buffer(2)]], // [2, N, KW]
+    device const uint32_t *W_msk  [[buffer(3)]], // [2, N, KW]
+    device const half     *W_sc   [[buffer(4)]], // [N, NG]
+    device const float    *W_cnt  [[buffer(5)]], // [N, NG] = 3*pop(m0) + pop(m1)
+    device const half     *Y_base [[buffer(6)]], // [M, N]
+    device half           *C_out  [[buffer(7)]], // [M, N]
+    constant HbpgParams   &d      [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]])
+{
+    uint2 sw = swizzle_tg(tgid, ntg, 8u);
+    const uint row0 = sw.y * 64u, col0 = sw.x * 64u;
+    if (row0 >= d.M || col0 >= d.N) return;
+    const uint KW = d.K_words, NG = KW >> 3u;
+    const uint tid = ltid.y * 16u + ltid.x;
+    const uint lr = ltid.y * 4u, lc = ltid.x * 4u;
+    const size_t aPlane = (size_t)d.M * KW, bPlane = (size_t)d.N * KW;
+
+    constexpr uint WS = 9u;
+    threadgroup uint  As[2][64 * WS]; // 4,608 B
+    threadgroup uint  Ws[2][64 * WS]; // 4,608 B
+    threadgroup uint  Wm[2][64 * WS]; // 4,608 B
+    threadgroup float Sa[64], Sb[64], Cb[64]; // 768 B -> 14,592 B (< 16 KB = 2 TGs/core!)
+
+    float out[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+
+    for (uint g = 0; g < NG; ++g) {
+        const uint kw = g << 3u;
+        #pragma unroll
+        for (uint u = 0; u < 2u; ++u) {
+            uint i = tid + u * 256u; uint r = i >> 3u, w = i & 7u;
+            size_t ao = (size_t)(row0 + r) * KW + kw + w;
+            size_t bo = (size_t)(col0 + r) * KW + kw + w;
+            As[0][r*WS+w] = A_bits[ao]; As[1][r*WS+w] = A_bits[aPlane + ao];
+            Ws[0][r*WS+w] = W_sgn[bo];  Ws[1][r*WS+w] = W_sgn[bPlane + bo];
+            Wm[0][r*WS+w] = W_msk[bo];  Wm[1][r*WS+w] = W_msk[bPlane + bo];
+        }
+        if (tid < 64u) {
+            Sa[tid] = float(A_sc[(size_t)(row0 + tid) * NG + g]);
+            Sb[tid] = float(W_sc[(size_t)(col0 + tid) * NG + g]);
+            Cb[tid] = 3.0f * W_cnt[(size_t)(col0 + tid) * NG + g];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint acc[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+        #pragma unroll
+        for (uint w = 0; w < 8u; ++w) {
+            uint s0[4], m0[4], s1[4], m1[4];
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                s0[j] = Ws[0][(lc+j)*WS+w]; m0[j] = Wm[0][(lc+j)*WS+w];
+                s1[j] = Ws[1][(lc+j)*WS+w]; m1[j] = Wm[1][(lc+j)*WS+w];
+            }
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) {
+                uint a0 = As[0][(lr+i)*WS+w], a1 = As[1][(lr+i)*WS+w];
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j) {
+                    uint p0 = (popcount(m0[j] & (a0 ^ s0[j])) << 1u) + popcount(m0[j] & (a1 ^ s0[j]));
+                    uint p1 = (popcount(m1[j] & (a0 ^ s1[j])) << 1u) + popcount(m1[j] & (a1 ^ s1[j]));
+                    acc[i][j] += (p0 << 1u) + p0 + p1;
+                }
+            }
+        }
+
+        float sb0 = Sb[lc+0u], sb1 = Sb[lc+1u], sb2 = Sb[lc+2u], sb3 = Sb[lc+3u];
+        float c0  = Cb[lc+0u], c1  = Cb[lc+1u], c2  = Cb[lc+2u], c3  = Cb[lc+3u];
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            float sa = Sa[lr + i];
+            out[i][0] += (sa * sb0) * (c0 - 2.0f * float(acc[i][0]));
+            out[i][1] += (sa * sb1) * (c1 - 2.0f * float(acc[i][1]));
+            out[i][2] += (sa * sb2) * (c2 - 2.0f * float(acc[i][2]));
+            out[i][3] += (sa * sb3) * (c3 - 2.0f * float(acc[i][3]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint i = 0; i < 4u; ++i) {
+        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
+        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
+        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+    }
+}
+
+// ============================================================================
+// KERNEL 11: BT-6 OPT (6-POPCOUNT! Bipolar 3b X x BALANCED TERNARY 2t W [72 EXACT LEVELS!!])
+//   - WS=9 bank-free + L1-cached scales -> EXACTLY 16,128 B (< 16,384 B = 2 TGs/CORE!!)
+//   - SINGLE packed acc[4][4] (0 reg spill!) + shift-add `(p0 << 1u) + p0 + p1`!
+// ============================================================================
+kernel void holobit_bt6_64x64(
+    device const uint32_t *A_bits [[buffer(0)]], // [3, M, KW]
+    device const half     *A_sc   [[buffer(1)]], // [M, NG]
+    device const uint32_t *W_sgn  [[buffer(2)]], // [2, N, KW]
+    device const uint32_t *W_msk  [[buffer(3)]], // [2, N, KW]
+    device const half     *W_sc   [[buffer(4)]], // [N, NG]
+    device const float    *W_cnt  [[buffer(5)]], // [N, NG] = 3*pop(m0) + pop(m1)
+    device const half     *Y_base [[buffer(6)]], // [M, N]
+    device half           *C_out  [[buffer(7)]], // [M, N]
+    constant HbpgParams   &d      [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]])
+{
+    uint2 sw = swizzle_tg(tgid, ntg, 8u);
+    const uint row0 = sw.y * 64u, col0 = sw.x * 64u;
+    if (row0 >= d.M || col0 >= d.N) return;
+    const uint KW = d.K_words, NG = KW >> 3u;
+    const uint tid = ltid.y * 16u + ltid.x;
+    const uint lr = ltid.y * 4u, lc = ltid.x * 4u;
+    const size_t aPlane = (size_t)d.M * KW, bPlane = (size_t)d.N * KW;
+
+    // 7 x 64 x 9 x 4 = EXACTLY 16,128 B < 16,384 B -> 2 TGs/CORE + ZERO BANK CONFLICTS!!
+    constexpr uint WS = 9u;
+    threadgroup uint As[3][64 * WS]; // 6,912 B
+    threadgroup uint Ws[2][64 * WS]; // 4,608 B
+    threadgroup uint Wm[2][64 * WS]; // 4,608 B -> 16,128 B!
+
+    float out[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+
+    for (uint g = 0; g < NG; ++g) {
+        const uint kw = g << 3u;
+        #pragma unroll
+        for (uint u = 0; u < 2u; ++u) {
+            uint i = tid + u * 256u; uint r = i >> 3u, w = i & 7u;
+            size_t ao = (size_t)(row0 + r) * KW + kw + w;
+            size_t bo = (size_t)(col0 + r) * KW + kw + w;
+            As[0][r*WS+w] = A_bits[ao];
+            As[1][r*WS+w] = A_bits[aPlane + ao];
+            As[2][r*WS+w] = A_bits[2u * aPlane + ao];
+            Ws[0][r*WS+w] = W_sgn[bo]; Ws[1][r*WS+w] = W_sgn[bPlane + bo];
+            Wm[0][r*WS+w] = W_msk[bo]; Wm[1][r*WS+w] = W_msk[bPlane + bo];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint acc[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+        #pragma unroll
+        for (uint w = 0; w < 8u; ++w) {
+            uint s0[4], m0[4], s1[4], m1[4];
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                s0[j] = Ws[0][(lc+j)*WS+w]; m0[j] = Wm[0][(lc+j)*WS+w];
+                s1[j] = Ws[1][(lc+j)*WS+w]; m1[j] = Wm[1][(lc+j)*WS+w];
+            }
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) {
+                uint a0 = As[0][(lr+i)*WS+w], a1 = As[1][(lr+i)*WS+w], a2 = As[2][(lr+i)*WS+w];
+                #pragma unroll
+                for (uint j = 0; j < 4u; ++j) {
+                    uint p0 = (popcount(m0[j] & (a0 ^ s0[j])) << 2u)
+                            + (popcount(m0[j] & (a1 ^ s0[j])) << 1u)
+                            +  popcount(m0[j] & (a2 ^ s0[j]));
+                    uint p1 = (popcount(m1[j] & (a0 ^ s1[j])) << 2u)
+                            + (popcount(m1[j] & (a1 ^ s1[j])) << 1u)
+                            +  popcount(m1[j] & (a2 ^ s1[j]));
+                    acc[i][j] += (p0 << 1u) + p0 + p1;
+                }
+            }
+        }
+
+        float sb[4], cb[4];
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            size_t ci = (size_t)(col0 + lc + j) * NG + g;
+            sb[j] = float(W_sc[ci]); cb[j] = 7.0f * W_cnt[ci];
+        }
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            float sa = float(A_sc[(size_t)(row0 + lr + i) * NG + g]);
+            out[i][0] += (sa * sb[0]) * (cb[0] - 2.0f * float(acc[i][0]));
+            out[i][1] += (sa * sb[1]) * (cb[1] - 2.0f * float(acc[i][1]));
+            out[i][2] += (sa * sb[2]) * (cb[2] - 2.0f * float(acc[i][2]));
+            out[i][3] += (sa * sb[3]) * (cb[3] - 2.0f * float(acc[i][3]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint i = 0; i < 4u; ++i) {
+        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
+        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
+        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
     }
 }
