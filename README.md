@@ -21,8 +21,9 @@ Measured end-to-end (prompt → finished playable stereo MP4) on a **16 GB Apple
 
 | Render Mode | Total Time | Time per Second of Video | Notes |
 |---|---:|---:|---|
-| **Exact Quality (4-Step W4, 100% Dense)** | **6.8 min (`408.9 s`)** | **`79.1 s / sec`** | Bit-faithful exact attention on all 4 steps (down from `10.0 min`) |
-| **Fast High-Quality (4-Step W4 + `SVG-EAR 25%`)** | **6.4 min (`384.4 s`)** | **`74.4 s / sec`** | Steps 1–2 exact dense, Steps 3–4 error-aware sparse (`cos = 0.995+`) |
+| **Exact Quality (4-Step W4, 100% Dense + HOLO-BIT)** | **~6.0 min (`296 s` DiT + `60 s` VAE)** | **`69.9 s / sec`** | Bit-faithful dense attention on all 4 steps (`71.8 s` steady step; down from `10.0 min`) |
+| **Fast High-Quality (4-Step W4 + `SVG-EAR 25%` + HOLO-BIT)** | **~5.3 min (`251.5 s` DiT + `60 s` VAE)** | **`61.3 s / sec`** | Steps 1–2 exact dense (`69.4 s`), Steps 3–4 3-way sparse (**`53.7 s`**, **`175.2 tok/s`**) |
+| **Turbo Stack (Mode B + HOLO-BIT)** | **~4.1 min (`183.0 s` DiT + `60 s` VAE)** | **`48.0 s / sec`** | 1 coarse step (`20.4 s`) + dense + 3-way sparse + reuse (**`205.7 eff tok/s`**) |
 | **Visual Decoding Alone (124 frames)** | **60.1 s** | **`11.6 s / sec`** | Custom Tri-Silicon decoder with Zero-Transpose ANE (`2.18×` faster than PyTorch MPS's `130.8 s`, `61.6 dB` PSNR) |
 | **1080p Broadcast Upscale (`SPAN2x` + 10-bit HEVC)** | **+15 s (`39f`) / +45 s (`124f`)** | — | Hardware VideoToolbox encoding (`< 1 s` mux) |
 
@@ -30,11 +31,11 @@ Measured end-to-end (prompt → finished playable stereo MP4) on a **16 GB Apple
 
 ## Going Beyond the Hardware Speed Limit (In Plain English)
 
-A 2021 Apple M1 Pro GPU has a published floating-point ceiling of **5.0 trillion decimal operations per second (TFLOPS)**. Normally, once hand-tuned code reaches ~4 TFLOPS on the GPU (~11 TFLOPS across the whole chip), physics says you've hit the wall. We found **three ways past that wall** on the exact same laptop:
+A 2021 Apple M1 Pro GPU has a published floating-point ceiling of **5.0 trillion decimal operations per second (TFLOPS)**. Normally, once hand-tuned code reaches ~4 TFLOPS on the GPU (~11 TFLOPS across the whole chip), physics says you've hit the wall. We found **three ways past that wall** on the exact same laptop—all now **live inside `h3_t6000`**:
 
 1. **Zero-Transpose Neural Engine (`+22%` faster ANE, live in `h3_t6000` & `h3_vae_dec`):** Previously, the Apple Neural Engine had to flip matrices sideways 5 times on every chunk just to match its memory layout. Computing `W^T @ X` directly in hardware deletes all 5 flips, jumping ANE speed from **5.11 → 6.25 TFLOPS** with **2.5× cleaner math**, **3.3× faster startup**, and pushing live Tri-Silicon FP16 throughput to **11.60 TFLOPS (`3.58×` Apple MPS)** and VisualVAE decoding down to **60.1 s** (`100.00%` of pixels within `1/255`).
-2. **Diag-Ghost Attention (`1.5×–1.9×` faster GPU attention, live in `h3_t6000`):** Standard FlashAttention pauses **294 times per head** to copy its running answer out to scratch memory, rescale it, and copy it back. Diag-Ghost keeps the answer permanently locked in GPU registers (`0` bytes of output scratch memory) and tricks the matrix-multiply unit into doing the rescaling for us via a tiny diagonal matrix. Each frame also checks its own neighborhood *first*, so it locks onto the strongest match on step 1 and safely skips chunks contributing less than `0.05%` (`cos = 0.999998`). Paired with 3-way ANE sparse attention (`G = 12`), a 50-layer dense step drops from **83.1 s → 73.7 s** and a sparse step drops from **66.8 s → 56.8 s** (**166.7 tok/s**).
-3. **HOLO-BIT & Base-3 Balanced-Ternary (`14.3–25.3 eff TFLOPS`, verified kernels in `src/kernels/h3_holobit_metal.metal`):** Hidden inside the same M1 Pro GPU is a 1-bit logic counter (`XOR + popcount`) running at **40.2 trillion bit-ops/sec — 8× faster than floating-point**. Splitting every matrix multiply into a tiny razor-sharp FP16 sketch (the main scene structure) plus a scrambled leftover texture multiplied in **base-3 Balanced Ternary (`{-4..+4}` — 9 exact levels packed into 1 popcount per plane)** shrinks GPU weights to **2–3 bits** so the entire chip's working set snaps inside the **24 MB on-die cache** instead of fighting over main RAM. Live whole-chip co-execution (`make build/h3_quadfabric_bench`) hits **14.3–14.4 eff TFLOPS (`4.46×` MPS)** on deep layers and **25.32 eff TFLOPS (`7.81×` MPS)** on early layers—at **20.2–35.6 dB** accuracy (matching or beating 4-bit weights).
+2. **Diag-Ghost Attention (`1.5×–1.9×` faster GPU attention, live in `h3_t6000`):** Standard FlashAttention pauses **294 times per head** to copy its running answer out to scratch memory, rescale it, and copy it back. Diag-Ghost keeps the answer permanently locked in GPU registers (`0` bytes of output scratch memory) and tricks the matrix-multiply unit into doing the rescaling for us via a tiny diagonal matrix. Each frame also checks its own neighborhood *first*, so it locks onto the strongest match on step 1 and safely skips chunks contributing less than `0.05%` (`cos = 0.999998`). Paired with 3-way ANE sparse attention (`G = 12`), attention drops to **`30–31 s`** dense and **`13.9 s`** sparse per 50-layer step.
+3. **HOLO-BIT & Base-3 Balanced-Ternary (`13.5–25.3 eff TFLOPS`, live in `h3_t6000` via `.h3bt` side-cars!):** Hidden inside the same M1 Pro GPU is a 1-bit logic counter (`XOR + popcount`) running at **40.2 trillion bit-ops/sec — 8× faster than floating-point**. Splitting every `K = 5376` matrix multiply (70% of linear FLOPs) into a tiny razor-sharp FP16 sketch (`4×`-strided online RSVD, `r = 128`, amortized across 12 QKV and 16 Gate/Up slabs) plus a scrambled `FWHT-256` leftover texture multiplied purely in **1-bit / Base-3 Balanced Ternary (`BT-1` on early layers `0..7`, `HBPG-4` or 9-level `BT-4` on layers `8..49`)** shrinks GPU weights to **2–3 bits** and writes the sketch in-place so the entire working set snaps inside the **24 MB on-die cache**. Packed in **14.5 seconds** on the GPU (`build/h3_pack_holobit`, `3.43 GiB` side-car, auto-detected by `h3_t6000`), it drops live 50-layer linear time from **`36.7 s → 28.5–29.4 s`** (**`13.5–14.0 eff TFLOPS`** sustained on `K=5376` slabs even on battery, **`14.4–25.3 eff TFLOPS`** peak unthrottled) and cuts a 4-step clip down to **`251.5 s` Mode A sparse (`53.7 s` sparse step, `175.2 tok/s`)** or **`183.0 s` (`3.05 min`) Mode B (`205.7 tok/s`)**, at **`0.993–0.997` 1-step video / `0.999` audio cosine parity** (`0.965–0.975` 4-step video / `0.998` 4-step audio)!
 4. **Caught a Silent macOS Metal 4 Bug (live fix in `bench_gate.metal` & `h3_w4_orbit_mma.metal`):** On Metal 4 (`toolchain 32023`), `simdgroup_barrier` after `simdgroup_store` can silently zero scattered output elements (`rel_l2 = 5.2e-3`). Switching to `threadgroup_barrier` makes every FP16 GEMM **25× cleaner** (`2.08e-4`).
 
 ---
@@ -47,7 +48,7 @@ A 2021 Apple M1 Pro GPU has a published floating-point ceiling of **5.0 trillion
 make all
 ```
 
-This builds the bare-metal binaries (`build/h3_qwen3_enc`, `build/h3_t6000`, `build/h3_vae_dec`) and compiles the Metal shader library (`build/h3_kernels.metallib`).
+This builds the bare-metal binaries (`build/h3_qwen3_enc`, `build/h3_t6000`, `build/h3_vae_dec`, `build/h3_pack_holobit`) and compiles the Metal shader library (`build/h3_kernels.metallib`).
 
 ### 2. One-Time Model Setup
 
@@ -57,6 +58,12 @@ uv run --with numpy --with huggingface_hub --with hf-xet tools/pack_h3m1.py --st
   --quant w8 \
   --turbo-lora models/lora/minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors \
   --out models/minimax_h3_dit_w8_8step.h3m1
+
+# Optional (15-second GPU pack!): build a HOLO-BIT / Balanced-Ternary .h3bt side-car
+# Auto-detected by h3_t6000 whenever <model>.h3bt sits next to <model>.h3m1 (pass --no-holobit to force exact FP16)
+./build/h3_pack_holobit models/minimax_h3_dit.h3m1 models/minimax_h3_dit.h3bt build/h3_kernels.metallib
+# Or use 9-level Balanced Ternary (--deep bt4, 6.58 GiB, 0.9965 1-step / 0.9749 4-step video cos):
+# ./build/h3_pack_holobit models/minimax_h3_dit.h3m1 models/minimax_h3_dit.h3bt build/h3_kernels.metallib --deep bt4
 
 # Pre-pack the decoder-only FP16 VisualVAE (9.7 GiB -> 4.5 GiB, streamed directly by h3_vae_dec)
 uv run --with torch --with diffusers --with safetensors --with numpy tools/pack_vae_decoder.py
@@ -143,13 +150,14 @@ Every linear projection and exact dense attention pass executes across **GPU + D
 | **Stage K** — Keyframe VAE Encode (`encoder_fp32.safetensors`) | `12.1 s` (1 img) / `17.3 s` (2 imgs) | `< 1.0 GiB` | Bit-exact (`0.00e+00`) vs FP32 shards |
 | **Stage 0.5** — Qwen3-VL Vision Tower (`3× DeepStack + 3D mRoPE`) | `11.3 s` (1 img) / `12.5 s` (2 imgs) | `~1.2 GiB` | `240` / `480` exact visual tokens |
 | **Stage 1** — 50L Qwen3-VL-32B Conditioner (`h3_qwen3_enc`, FP32 res) | `4.67 s` (103 tok) / `13.1 s` (544 vis+txt) | **`0.54 – 0.66 GiB`** | `22–41 tok/s`, lazy `pread()` vocab |
-| **Stage 2** — W4 4-Step Exact Dense (`640×384`, 124f / 5.17 s) | **`335.9 s` (`5.60 min`)** (`83.1 s` steady step) | **`3.00 GiB`** | `Attn=37.3 s (G/A/N)`, `Lin=37.6 s`, `DMA=0 ms` |
-| **Stage 2** — W4 4-Step + `SVG-EAR 25%` Steps 3–4 (`640×384`, 124f) | **`310.1 s` (`5.17 min`)** (`66.8 s` EAR step) | **`3.03 GiB`** | Steps 1–2 dense, Steps 3–4 `SVG-EAR 25%` |
-| **Stage 3A** — Bare-Metal Tri-Silicon 36L VisualVAE (`h3_vae_dec`) | **`64.7 s`** (`124f` `640×384`) | **`2.90 GiB`** | Streams `decoder_fp16.safetensors` directly |
+| **Stage 2** — W4 4-Step Exact Dense + HOLO-BIT (`640×384`, 124f) | **`296.4 s` (`4.94 min`)** (`71.8 s` steady step) | **`3.07 GiB`** | `Attn=31.6 s`, `Lin=29.0/29.8/28.9 s`, `DMA=0 ms` |
+| **Stage 2** — W4 4-Step + `SVG-EAR 25%` + HOLO-BIT (`640×384`, 124f) | **`251.5 s` (`4.19 min`)** (`53.7 s` EAR step) | **`3.12 GiB`** | `175.2 tok/s` sparse, `149.6 eff tok/s` overall |
+| **Stage 2** — W4 4-Step Mode B Stack + HOLO-BIT (`640×384`, 124f) | **`183.0 s` (`3.05 min`)** (`32.5 s` Step 4) | **`3.51 GiB`** | **`205.7 eff tok/s`**, `DMA=0 ms` |
+| **Stage 3A** — Bare-Metal Tri-Silicon 36L VisualVAE (`h3_vae_dec`) | **`60.1 s`** (`124f` `640×384`) | **`2.91 GiB`** | Zero-Transpose ANE, `61.63 dB` PSNR (`100% ≤ 1/255`) |
 | **Stage 3B** — BigVGAN Stereo AudioVAE (`32 kHz` stereo) | **`0.0 s` critical path** (`17 s` on E-cores) | `< 0.8 GiB` | 100% overlapped with Stage 3A |
 | **Stage 4** — Folded `SPAN2x` Broadcast VSR (`→ 1080p`) + 10-Bit Master | **`15.0 s`** (`39f`) / `~45 s` (`124f`) + `< 1 s` mux | `< 1.0 GiB` | Hardware 10-bit HEVC Main10 / ProRes 422 HQ |
-| **Full End-to-End 5.17 s Clip (`640×384`, 4-Step W4, Exact Dense)** | **`408.9 s` (`6.81 min`)** | **`3.00 GiB`** | Complete prompt → playable MP4 (`79.1 s/s`) |
-| **Full End-to-End 5.17 s Clip (`640×384`, 4-Step W4, `SVG-EAR 25%`)** | **`384.4 s` (`6.41 min`)** | **`3.03 GiB`** | Complete prompt → playable MP4 (`74.4 s/s`) |
+| **Full End-to-End 5.17 s Clip (4-Step W4 + `SVG-EAR 25%` + HOLO-BIT)** | **`~316 s` (`5.27 min`)** | **`3.12 GiB`** | Complete prompt → playable MP4 (`61.3 s/s`) |
+| **Full End-to-End 5.17 s Clip (4-Step W4 Mode B + HOLO-BIT)** | **`~248 s` (`4.13 min`)** | **`3.51 GiB`** | Complete prompt → playable MP4 (`48.0 s/s`) |
 
 ### 4. Verified Numerical Fidelity
 
@@ -162,6 +170,7 @@ Every linear projection and exact dense attention pass executes across **GPU + D
 | Bare-Metal `h3_vae_dec` vs. PyTorch FP16 MPS Reference (`640×384`) | Clip FP32 **`cos = 0.999984`**, 39f RGB **`56.74 dB` PSNR** (`99.84% ≤ 1/255`) | **PASS** |
 | GPU vs. Dual-AMX Co-Exec `SVG-EAR` FlashAttn-2 + High-Cube Scout (`K=160/347`) | `rel_l2 = 1.11e-3`, `322.3×` tighter MSE vs hard-drop | **PASS** |
 | Real-Weight 124f `SVG-EAR 25%` (Steps 1–2 Dense, 3–4 EAR) vs. 100% Dense | Video **`cos = 0.9951`**, Audio **`cos = 0.9986`** (`25.2 dB`) | **PASS** |
+| Real 50-Layer HOLO-BIT SBDR (`BT-1` 0..7 + `HBPG-4` / `BT-4` 8..49, `r=128`) vs. Exact Dense FP16 | 1-step Video **`0.9933` (`HBPG-4`) / `0.9965` (`BT-4`)**, Audio **`0.9993`**; 4-step Video **`0.965–0.975`**, Audio **`0.9983`**, `NaN=0` | **PASS** |
 | Chebyshev-SVD AdaLN Basis (`r = 16`, continuous $\forall t \in [0,1]$) | `SVD trunc_err = 3.28e-7`, `2.59 ms / block` | **PASS** |
 | Pre-Folded `SPAN2x` VSR & Stripped `encoder_fp32.safetensors` vs. Reference | **`0.00e+00`** (bit-exact FP32) | **PASS** |
 

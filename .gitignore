@@ -7,6 +7,7 @@ build/
 # Model weights, tokenizers, and packed containers
 models/
 *.h3m1
+*.h3bt
 *.h3enc
 *.safetensors
 *.bin

@@ -133,6 +133,8 @@ def main():
     ap.add_argument("--active-pct", type=int, default=0, help="Active-Set Token Flow: top-p%% drifting video tokens kept exact on reused layers (default 0)")
     ap.add_argument("--taylor-damping", type=float, default=0.0, help="Canonical-u 1st-order Taylor damping on reused residuals (default 0.0)")
     ap.add_argument("--dit", type=str, default=None, help="Explicit path to .h3m1 file (W4 or W8)")
+    ap.add_argument("--holobit", type=str, default=None, help="Explicit path to .h3bt HOLO-BIT / Balanced-Ternary side-car (auto-detects <dit>.h3bt)")
+    ap.add_argument("--no-holobit", action="store_true", help="Disable HOLO-BIT even if <dit>.h3bt exists alongside <dit>.h3m1")
     ap.add_argument("--ode-beta", type=float, default=0.0, help="Frontier 1: IF-AB2-u curvature weight (0=Euler, 0.35..1.0=AB2)")
     ap.add_argument("--knot-gamma", type=float, default=1.0, help="Frontier 1: Variational knot exponent (1.0=uniform, 1.4=variational)")
     ap.add_argument("--prompt-gain", type=float, default=0.25, help="Annealed prompt-key logit boost on video queries in Steps 1-3 (0=off, default 0.25)")
@@ -293,6 +295,10 @@ def main():
             dit_cmd.append("--debug")
         if args.no_ane:
             dit_cmd.append("--no-ane")
+        if args.holobit:
+            dit_cmd += ["--holobit", args.holobit]
+        if args.no_holobit:
+            dit_cmd.append("--no-holobit")
         if args.dense_attn:
             dit_cmd.append("--dense-attn")
         subprocess.run(dit_cmd, check=True)
@@ -364,6 +370,10 @@ def main():
                 hi_cmd.append("--debug")
             if args.no_ane:
                 hi_cmd.append("--no-ane")
+            if args.holobit:
+                hi_cmd += ["--holobit", args.holobit]
+            if args.no_holobit:
+                hi_cmd.append("--no-holobit")
             if args.dense_attn:
                 hi_cmd.append("--dense-attn")
             subprocess.run(hi_cmd, check=True)

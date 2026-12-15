@@ -22,7 +22,7 @@
 
 struct GemmDims      { uint32_t M, N, K, ldC, accumulate; };
 struct BitPackParams { uint32_t rows, K, n_bits; float clip_sigma; };
-struct HbpgParams    { uint32_t M, N, K_words, add_base; };
+struct HbpgParams    { uint32_t M, N, K_words, add_base, ldC; };
 struct AttnParams    { uint32_t seq_len, num_heads; float inv_sqrt_d, out_scale, mass_skip_eps; };
 
 static void load_bin(const char *path, void *dst, size_t bytes) {
@@ -310,7 +310,7 @@ int main(int argc, const char **argv) {
                     {
                         GemmDims gd1 = { R, N, K, N, 0u };
                         GemmDims gd2 = { M, N, R, N, 2u }; // adds y_dc row!
-                        HbpgParams hp = { M, N, KW, 1u };  // adds Y_base!
+                        HbpgParams hp = { M, N, KW, 1u, N };  // adds Y_base!
                         auto once = [&]() -> double {
                             id<MTLCommandBuffer> cb = [q commandBuffer];
                             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];

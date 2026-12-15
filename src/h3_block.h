@@ -18,6 +18,12 @@ typedef struct {
 } H3W4Linear;
 
 typedef struct {
+    id<MTLBuffer> buf;         // Optional .h3bt bit-plane ring slot buffer (nil = exact FP16)
+    uint32_t      mode;        // H3BT_MODE_NONE / BT1 / HBPG4 / BT4
+    uint32_t      rank;        // SBDR spectral rank r (e.g. 128 or 192, multiple of 64)
+} H3HoloBlockWeights;
+
+typedef struct {
     H3W4Linear to_q;      // 5376 -> 7168
     H3W4Linear to_k;      // 5376 -> 7168
     H3W4Linear to_v;      // 5376 -> 7168
@@ -32,6 +38,7 @@ typedef struct {
     id<MTLBuffer> norm_k;     size_t norm_k_off;
     id<MTLBuffer> rpbh_signs; size_t signs_off;
     H3AdaLnChebBlock adaln;
+    H3HoloBlockWeights holo;
 } H3BlockWeights;
 
 typedef struct {
@@ -66,7 +73,16 @@ typedef struct {
                      maxSeqLen:(uint32_t)maxSeqLen
                      enableAne:(BOOL)enableAne;
 
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                       library:(id<MTLLibrary>)library
+                     maxSeqLen:(uint32_t)maxSeqLen
+                     enableAne:(BOOL)enableAne
+                 enableHoloBit:(BOOL)enableHoloBit;
+
+- (void)setHoloSgnBits:(const uint32_t *)sgnBits;
+
 @property (nonatomic, readonly) BOOL aneActive;
+@property (nonatomic, readonly) BOOL holoActive;
 @property (nonatomic) BOOL enableAneAttn; // Tri-Silicon Direct ANE Exact Dense FlashAttn-2 (GPU+AMX+ANE!)
 @property (nonatomic) uint32_t modSlots; // 3 (base), 4 (hires OR kf), 5 (kf-anchored adaptive hires!)
 @property (nonatomic) BOOL debugCheckStages; // When YES, checks each intermediate stage for non-finite values!

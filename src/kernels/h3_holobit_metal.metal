@@ -51,6 +51,14 @@ struct HbpgParams {
     uint N;
     uint K_words;     // K / 32 (multiple of 8)
     uint add_base;    // 1: C = Y_base + Y_bit, 0: C = Y_bit
+    uint ldC;         // output row stride in elements (0 -> defaults to N)
+};
+
+struct RowCenterParams {
+    uint M;
+    uint K;
+    uint sub_shift;   // 0, 1, or 2 (stride = 1 << sub_shift for strided RSVD subspace sketch!)
+    uint sub_M;       // number of subsampled rows written to X_sub (multiple of 64)
 };
 
 struct AttnParams {
@@ -299,12 +307,16 @@ kernel void holobit_hbpg4_64x64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint ldC = (d.ldC > 0u) ? d.ldC : d.N;
     #pragma unroll
     for (uint i = 0; i < 4u; ++i) {
-        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        uint gr = row0 + lr + i;
+        uint gc = col0 + lc;
+        size_t off_c = (size_t)gr * ldC + gc;
         float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
-        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
-        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+        if (d.add_base == 1u)      v += float4(*reinterpret_cast<const device half4 *>(Y_base + (size_t)gr * d.N + gc));
+        else if (d.add_base == 2u) v += float4(*reinterpret_cast<const device half4 *>(C_out + off_c));
+        *reinterpret_cast<device half4 *>(C_out + off_c) = half4(v);
     }
 }
 
@@ -402,12 +414,14 @@ kernel void holobit_hbpg6_64x64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint ldC = (d.ldC > 0u) ? d.ldC : d.N;
     #pragma unroll
     for (uint i = 0; i < 4u; ++i) {
-        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        uint gr = row0 + lr + i;
+        uint gc = col0 + lc;
         float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
-        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
-        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + (size_t)gr * d.N + gc));
+        *reinterpret_cast<device half4 *>(C_out + (size_t)gr * ldC + gc) = half4(v);
     }
 }
 
@@ -506,12 +520,14 @@ kernel void holobit_hbpg8_64x64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint ldC = (d.ldC > 0u) ? d.ldC : d.N;
     #pragma unroll
     for (uint i = 0; i < 4u; ++i) {
-        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        uint gr = row0 + lr + i;
+        uint gc = col0 + lc;
         float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
-        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
-        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + (size_t)gr * d.N + gc));
+        *reinterpret_cast<device half4 *>(C_out + (size_t)gr * ldC + gc) = half4(v);
     }
 }
 
@@ -1029,7 +1045,8 @@ kernel void holobit_bt1_128x64(
         #pragma unroll
         for (uint u = 0; u < 4u; ++u) {
             uint i = tid + u * 256u; uint r = i >> 3u, w = i & 7u;
-            As[r * WS + w] = A_bits[(size_t)(row0 + r) * KW + kw + w];
+            uint gr = min(row0 + r, d.M - 1u);
+            As[r * WS + w] = A_bits[(size_t)gr * KW + kw + w];
         }
         #pragma unroll
         for (uint u = 0; u < 2u; ++u) {
@@ -1066,7 +1083,8 @@ kernel void holobit_bt1_128x64(
         }
         #pragma unroll
         for (uint i = 0; i < 8u; ++i) {
-            float sa = float(A_sc[(size_t)(row0 + lr + i) * NG + g]);
+            uint gr = min(row0 + lr + i, d.M - 1u);
+            float sa = float(A_sc[(size_t)gr * NG + g]);
             out[i][0] += (sa * sb[0]) * (cb[0] - 2.0f * float(acc[i][0]));
             out[i][1] += (sa * sb[1]) * (cb[1] - 2.0f * float(acc[i][1]));
             out[i][2] += (sa * sb[2]) * (cb[2] - 2.0f * float(acc[i][2]));
@@ -1075,12 +1093,18 @@ kernel void holobit_bt1_128x64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint ldC = (d.ldC > 0u) ? d.ldC : d.N;
     #pragma unroll
     for (uint i = 0; i < 8u; ++i) {
-        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
-        float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
-        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
-        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+        uint gr = row0 + lr + i;
+        if (gr < d.M) {
+            uint gc = col0 + lc;
+            size_t off_c = (size_t)gr * ldC + gc;
+            float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
+            if (d.add_base == 1u)      v += float4(*reinterpret_cast<const device half4 *>(Y_base + (size_t)gr * d.N + gc));
+            else if (d.add_base == 2u) v += float4(*reinterpret_cast<const device half4 *>(C_out + off_c));
+            *reinterpret_cast<device half4 *>(C_out + off_c) = half4(v);
+        }
     }
 }
 
@@ -1170,12 +1194,16 @@ kernel void holobit_bt4_64x64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint ldC = (d.ldC > 0u) ? d.ldC : d.N;
     #pragma unroll
     for (uint i = 0; i < 4u; ++i) {
-        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        uint gr = row0 + lr + i;
+        uint gc = col0 + lc;
+        size_t off_c = (size_t)gr * ldC + gc;
         float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
-        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
-        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+        if (d.add_base == 1u)      v += float4(*reinterpret_cast<const device half4 *>(Y_base + (size_t)gr * d.N + gc));
+        else if (d.add_base == 2u) v += float4(*reinterpret_cast<const device half4 *>(C_out + off_c));
+        *reinterpret_cast<device half4 *>(C_out + off_c) = half4(v);
     }
 }
 
@@ -1270,11 +1298,175 @@ kernel void holobit_bt6_64x64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const uint ldC = (d.ldC > 0u) ? d.ldC : d.N;
     #pragma unroll
     for (uint i = 0; i < 4u; ++i) {
-        size_t off = (size_t)(row0 + lr + i) * d.N + (col0 + lc);
+        uint gr = row0 + lr + i;
+        uint gc = col0 + lc;
         float4 v = float4(out[i][0], out[i][1], out[i][2], out[i][3]);
-        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + off));
-        *reinterpret_cast<device half4 *>(C_out + off) = half4(v);
+        if (d.add_base) v += float4(*reinterpret_cast<const device half4 *>(Y_base + (size_t)gr * d.N + gc));
+        *reinterpret_cast<device half4 *>(C_out + (size_t)gr * ldC + gc) = half4(v);
     }
+}
+
+// ============================================================================
+// KERNEL 12: Coalesced Row-Mean & Centering for Live SBDR!
+//   Computes x_mean[K] = mean_m(X[m, K]) and X_c[M, K] = X[M, K] - x_mean[K].
+//   Dispatch: grid = (K / 64, 1, 1), threadgroup = (32, 8, 1) (128-B coalesced!)
+// ============================================================================
+kernel void holobit_row_mean_center(
+    device const half        *X      [[buffer(0)]],
+    device half              *x_mean [[buffer(1)]],
+    device half              *X_c    [[buffer(2)]],
+    device half              *X_sub  [[buffer(3)]],
+    constant RowCenterParams &p      [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]])
+{
+    const uint col = tgid.x * 64u + ltid.x * 2u;
+    if (col >= p.K) return;
+    const uint ty = ltid.y;
+
+    float2 sum = float2(0.0f);
+    for (uint m = ty; m < p.M; m += 8u) {
+        sum += float2(*reinterpret_cast<const device half2 *>(X + (size_t)m * p.K + col));
+    }
+
+    threadgroup float2 part[8][32];
+    part[ty][ltid.x] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 tot = part[0][ltid.x] + part[1][ltid.x] + part[2][ltid.x] + part[3][ltid.x]
+               + part[4][ltid.x] + part[5][ltid.x] + part[6][ltid.x] + part[7][ltid.x];
+    float2 mean = tot * (1.0f / float(p.M));
+
+    if (ty == 0u) {
+        *reinterpret_cast<device half2 *>(x_mean + col) = half2(mean);
+    }
+    const uint sub_mask = (1u << p.sub_shift) - 1u;
+    for (uint m = ty; m < p.M; m += 8u) {
+        float2 v = float2(*reinterpret_cast<const device half2 *>(X + (size_t)m * p.K + col));
+        half2 vc = half2(v - mean);
+        *reinterpret_cast<device half2 *>(X_c + (size_t)m * p.K + col) = vc;
+        if (p.sub_M > 0u && ((m & sub_mask) == 0u)) {
+            uint ms = m >> p.sub_shift;
+            if (ms < p.sub_M) {
+                *reinterpret_cast<device half2 *>(X_sub + (size_t)ms * p.K + col) = vc;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// KERNEL 13: Fused Spectral Projection from AMX-Packed Weight Slab!
+//   Reads W directly from B_amx[N/64, K, 64] (zero B_gpu needed!) and computes:
+//     - C[M, N] = A[M, K] @ W[K, N]            (e.g. T_r[r, 1792] = V_r^T @ W)
+//     - When d.accumulate == 1: ALSO computes y_dc[N] = x_mean[K] @ W[K, N]
+//       in the SAME single pass over B_amx (0 extra DRAM reads of W!)
+//   Dispatch: grid = (N / 64, M / 64, 1), threadgroup = (128, 1, 1)
+// ============================================================================
+kernel void holobit_fp16_gemm_from_amx_b(
+    device const half *A      [[buffer(0)]], // [M, K] row-major (e.g. V_r^T)
+    device const half *B_amx  [[buffer(1)]], // [N/64, K, 64] AMX-packed panels
+    device const half *x_mean [[buffer(2)]], // [K] (read only when d.accumulate == 1)
+    device half       *y_dc   [[buffer(3)]], // [N] (written only when d.accumulate == 1)
+    device half       *C      [[buffer(4)]], // [M, ldC]
+    constant GemmDims &d      [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint2 sw = swizzle_tg(tgid, ntg, 8u);
+    const uint row0 = sw.y * 64u, col0 = sw.x * 64u;
+    if (row0 >= d.M || col0 >= d.N) return;
+    const uint sg_row = (sgid >> 1u) * 32u, sg_col = (sgid & 1u) * 32u;
+    const bool do_dc  = (d.accumulate == 1u) && (row0 == 0u);
+
+    device const half *B_panel = B_amx + (size_t)(col0 >> 6u) * d.K * 64u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    constexpr uint AS = 40u, BS = 72u;
+    threadgroup half  As[64 * AS];
+    threadgroup half  Bs[32 * BS];
+    threadgroup float xm_s[32];
+    threadgroup float dc_red[64];
+    float dc_acc = 0.0f;
+
+    for (uint k = 0; k < d.K; k += 32u) {
+        {
+            uint r = tid >> 1u, c = (tid & 1u) * 16u;
+            const device half4 *s = reinterpret_cast<const device half4 *>(A + (size_t)(row0 + r) * d.K + k + c);
+            threadgroup half4  *t = reinterpret_cast<threadgroup half4 *>(As + r * AS + c);
+            t[0] = s[0]; t[1] = s[1]; t[2] = s[2]; t[3] = s[3];
+        }
+        {
+            uint r = tid >> 2u, c = (tid & 3u) * 16u;
+            const device half4 *s = reinterpret_cast<const device half4 *>(B_panel + (size_t)(k + r) * 64u + c);
+            threadgroup half4  *t = reinterpret_cast<threadgroup half4 *>(Bs + r * BS + c);
+            t[0] = s[0]; t[1] = s[1]; t[2] = s[2]; t[3] = s[3];
+        }
+        if (do_dc && tid < 32u) {
+            xm_s[tid] = float(x_mean[k + tid]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (do_dc) {
+            uint dc_col = tid & 63u;
+            uint dc_k0  = (tid >> 6u) * 16u;
+            #pragma unroll
+            for (uint kk = 0u; kk < 16u; ++kk) {
+                dc_acc += xm_s[dc_k0 + kk] * float(Bs[(dc_k0 + kk) * BS + dc_col]);
+            }
+        }
+
+        #pragma unroll
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a[4], b[4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], As + (sg_row + i * 8u) * AS + kk, AS);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], Bs + kk * BS + (sg_col + j * 8u), BS);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (do_dc) {
+        if (tid >= 64u) dc_red[tid - 64u] = dc_acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) y_dc[col0 + tid] = half(dc_acc + dc_red[tid]);
+    }
+
+    threadgroup float *sg_out = reinterpret_cast<threadgroup float *>(As) + sgid * 256u;
+    const uint ldC = (d.ldC > 0u) ? d.ldC : d.N;
+    #pragma unroll
+    for (uint qi = 0; qi < 2u; ++qi)
+        for (uint qj = 0; qj < 2u; ++qj) {
+            simdgroup_store(acc[qi*2][qj*2],     sg_out,        16u);
+            simdgroup_store(acc[qi*2][qj*2+1],   sg_out + 8u,   16u);
+            simdgroup_store(acc[qi*2+1][qj*2],   sg_out + 128u, 16u);
+            simdgroup_store(acc[qi*2+1][qj*2+1], sg_out + 136u, 16u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint r = lane >> 1u, c = (lane & 1u) * 8u;
+            uint gr = row0 + sg_row + qi * 16u + r;
+            uint gc = col0 + sg_col + qj * 16u + c;
+            device half4 *dst = reinterpret_cast<device half4 *>(C + (size_t)gr * ldC + gc);
+            const threadgroup float4 *src = reinterpret_cast<const threadgroup float4 *>(sg_out + r * 16u + c);
+            if (d.accumulate == 2u) {
+                dst[0] = half4(float4(dst[0]) + src[0]);
+                dst[1] = half4(float4(dst[1]) + src[1]);
+            } else {
+                dst[0] = half4(src[0]);
+                dst[1] = half4(src[1]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 }

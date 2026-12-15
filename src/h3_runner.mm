@@ -6,9 +6,12 @@
 
 #include "h3_common.h"
 #include "h3m1_format.h"
+#include "h3bt_format.h"
 #include "adaln_cheb.h"
 #include "dit_scheduler.h"
 #include "h3_block.h"
+
+#include <unistd.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,6 +282,8 @@ static void print_usage(const char *prog) {
     printf("  --active-pct <0..100>    Active-Set Token Flow: top-p%% drifting video tokens kept exact on reused layers [default: 0]\n");
     printf("  --taylor-damping <f>     Canonical-u 1st-order Taylor damping on reused residuals (0=zero-order copy) [default: 0.0]\n");
     printf("  --seed <N>               Deterministic RNG seed [default: 42]\n");
+    printf("  --holobit <path>         HOLO-BIT / Balanced-Ternary .h3bt side-car (auto-detects <model>.h3bt)\n");
+    printf("  --no-holobit             Disable HOLO-BIT even if <model>.h3bt exists alongside <model>.h3m1\n");
     printf("  --no-ane                 Disable Direct ANE (GPU+AMX fallback)\n");
 }
 
@@ -305,6 +310,8 @@ int main(int argc, const char **argv) {
         uint64_t seed = 42ULL;
         BOOL use_ane = YES;
         BOOL use_ane_attn = YES;
+        const char *holobit_path = NULL;
+        int no_holobit = 0;
 
         int debug_layers = 0;
         // fl2va keyframes: conditioning rows that are fed every step and never updated
@@ -350,6 +357,8 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--active-pct") == 0    && i + 1 < argc) active_pct = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--taylor-damping") == 0 && i + 1 < argc) taylor_damping = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--dense-attn") == 0)                    dense_attn  = 1;
+            else if (strcmp(argv[i], "--holobit") == 0       && i + 1 < argc) holobit_path = argv[++i];
+            else if (strcmp(argv[i], "--no-holobit") == 0)                    no_holobit  = 1;
             else if (strcmp(argv[i], "--no-ane") == 0)                        use_ane     = NO;
             else if (strcmp(argv[i], "--no-ane-attn") == 0)                   use_ane_attn = NO;
             else if (strcmp(argv[i], "--debug") == 0)                         debug_layers = 1;
@@ -435,6 +444,50 @@ int main(int argc, const char **argv) {
             [dev newBufferWithLength:(NSUInteger)hdr.block_stride options:MTLResourceStorageModeShared],
             [dev newBufferWithLength:(NSUInteger)hdr.block_stride options:MTLResourceStorageModeShared]
         };
+
+        // Optional HOLO-BIT / Balanced-Ternary .h3bt side-car (explicit --holobit or auto <model>.h3bt!)
+        char auto_bt_path[1024] = {0};
+        const char *resolved_bt_path = NULL;
+        BOOL explicit_bt = (holobit_path != NULL);
+        if (holobit_path && !no_holobit) {
+            resolved_bt_path = holobit_path;
+        } else if (!no_holobit) {
+            size_t plen = strlen(h3m1_path);
+            if (plen > 5 && strcmp(h3m1_path + plen - 5, ".h3m1") == 0 && plen < sizeof(auto_bt_path) - 2) {
+                memcpy(auto_bt_path, h3m1_path, plen - 5);
+                memcpy(auto_bt_path + plen - 5, ".h3bt", 6);
+                if (access(auto_bt_path, R_OK) == 0) resolved_bt_path = auto_bt_path;
+            }
+        }
+
+        BOOL use_holo = NO;
+        H3BTHeader btHdr = {};
+        id<MTLIOFileHandle> btIoFile = nil;
+        id<MTLBuffer> btRing[2] = { nil, nil };
+        if (resolved_bt_path) {
+            FILE *bfp = fopen(resolved_bt_path, "rb");
+            BOOL ok = (bfp && fread(&btHdr, sizeof(btHdr), 1, bfp) == 1 &&
+                       btHdr.magic == H3BT_MAGIC && btHdr.version == H3BT_VERSION &&
+                       btHdr.num_layers == hdr.num_layers && btHdr.hidden_size == hdr.hidden_size &&
+                       btHdr.src_apply_hadamard == hdr.apply_hadamard);
+            if (bfp) fclose(bfp);
+            if (ok) {
+                btIoFile = [dev newIOFileHandleWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:resolved_bt_path]] error:&err];
+                if (btIoFile) {
+                    btRing[0] = [dev newBufferWithLength:(NSUInteger)btHdr.block_stride options:MTLResourceStorageModeShared];
+                    btRing[1] = [dev newBufferWithLength:(NSUInteger)btHdr.block_stride options:MTLResourceStorageModeShared];
+                    use_holo = YES;
+                }
+            }
+            if (!use_holo) {
+                if (explicit_bt) {
+                    fprintf(stderr, "FATAL: invalid or mismatched .h3bt side-car %s\n", resolved_bt_path);
+                    return 1;
+                } else {
+                    fprintf(stderr, "[WARN] Ignoring incompatible side-car %s; using exact FP16.\n", resolved_bt_path);
+                }
+            }
+        }
 
         // 4. Context embedder (5120 -> 5376) + 2-Layer Token Refiner (run ONCE per clip!)
         float *text_embeds = (float *)h3_alloc_aligned(64, (size_t)T_text * H3_HIDDEN_SIZE * 4u);
@@ -596,20 +649,37 @@ int main(int argc, const char **argv) {
         float t_start_fg = sched.sigmas_v[0];
 
         double t_init0 = h3_now_sec();
-        H3BlockEngine *engine = [[H3BlockEngine alloc] initWithDevice:dev library:lib maxSeqLen:fullL.seq_len enableAne:use_ane];
+        H3BlockEngine *engine = [[H3BlockEngine alloc] initWithDevice:dev library:lib maxSeqLen:fullL.seq_len enableAne:use_ane enableHoloBit:use_holo];
+        if (use_holo) [engine setHoloSgnBits:btHdr.sgn_bits];
         engine.enableAneAttn = use_ane_attn;
         // AdaLN slots: 3 (base), 4 (adaptive hires OR keyframes), 5 (keyframe-anchored adaptive hires!)
         engine.modSlots = (adaptive_hires && fullL.num_keyframe_rows > 0u) ? 5u
                         : ((adaptive_hires || fullL.num_keyframe_rows > 0u) ? 4u : 3u);
         double init_ms = (h3_now_sec() - t_init0) * 1e3;
 
+        auto bt_mode_name = [](uint32_t m) -> const char * {
+            if (m == H3BT_MODE_BT1)   return "BT-1";
+            if (m == H3BT_MODE_HBPG4) return "HBPG-4";
+            if (m == H3BT_MODE_BT4)   return "BT-4";
+            return "FP16";
+        };
+
         printf("========================================================================\n");
         printf(" h3-t6000 — MiniMax-H3 Bare-Metal Tri-Silicon Video+Audio DiT Engine\n");
         printf("========================================================================\n");
         printf("Model         : %s (50L + 2L Refiner, Quant=%s, Turbo=%s)\n",
                h3m1_path, (hdr.quant_type == H3M1_QUANT_W8_SYM) ? "W8-SYM" : "W4-ORBIT", (hdr.flags & 1u) ? "YES" : "NO");
+        if (use_holo) {
+            printf("HOLO-BIT SBDR : %s (Early [0..%u): %s, Deep [%u..%u): %s, %.1f MiB/blk)\n",
+                   resolved_bt_path, btHdr.early_layers, bt_mode_name(btHdr.early_mode),
+                   btHdr.early_layers, btHdr.num_layers, bt_mode_name(btHdr.deep_mode),
+                   (double)btHdr.block_stride / (1024.0 * 1024.0));
+        }
         printf("Compute Mode  : %s (init %.0f ms)\n",
-               engine.aneActive ? "TRI-SILICON (GPU + Dual-AMX + Direct ANE)" : "DUAL-SILICON (GPU + Dual-AMX)", init_ms);
+               engine.aneActive ? (use_holo ? "QUAD-ALGEBRA TRI-SILICON (HOLO-BIT GPU + Dual-AMX + Zero-XP ANE)"
+                                            : "TRI-SILICON (GPU + Dual-AMX + Direct ANE)")
+                                : (use_holo ? "DUAL-SILICON (HOLO-BIT GPU + Dual-AMX)"
+                                            : "DUAL-SILICON (GPU + Dual-AMX)"), init_ms);
         printf("Output Target : %ux%u, %u frames (%.2fs @ 24fps) | Latents: (%u,%u,%u) Audio: 2x%u\n",
                width, height, num_frames, (double)num_frames / 24.0, T_lat, H_lat, W_lat, T_audio);
         printf("Packed Seq    : Full S=%u (%u video + %u audio + %u text) | Steps: %u (sv=%.1f sa=%.1f str=%.2f beta=%.2f gam=%.2f)\n",
@@ -949,21 +1019,38 @@ int main(int argc, const char **argv) {
             double sum_dma_ms = 0.0, sum_attn_ms = 0.0, sum_attn_g = 0.0, sum_attn_a = 0.0, sum_attn_n = 0.0;
             double sum_lin_g = 0.0, sum_lin_a = 0.0, sum_lin_n = 0.0;
             uint32_t last_hgpu = H3_NUM_HEADS, last_hane = 0u;
-            id<MTLIOCommandBuffer> dmaCb = enqueue_block_dma(ioQueue, ioFile, ring[0], hdr.off_blocks, hdr.block_stride);
+            id<MTLIOCommandBuffer> dmaCb   = enqueue_block_dma(ioQueue, ioFile, ring[0], hdr.off_blocks, hdr.block_stride);
+            id<MTLIOCommandBuffer> btDmaCb = use_holo ? enqueue_block_dma(ioQueue, btIoFile, btRing[0], btHdr.off_blocks, btHdr.block_stride) : nil;
 
             for (uint32_t l = 0; l < hdr.logical_layers; ++l) {
                 int slot = (int)(l & 1u);
+                uint32_t phys_cur = l % hdr.num_layers;
                 double td0 = h3_now_sec();
                 [dmaCb waitUntilCompleted];
+                if (btDmaCb) [btDmaCb waitUntilCompleted];
                 if (l > 0u) sum_dma_ms += (h3_now_sec() - td0) * 1e3;
                 if (l + 1u < hdr.logical_layers) {
                     uint32_t phys_next = (l + 1u) % hdr.num_layers;
                     dmaCb = enqueue_block_dma(ioQueue, ioFile, ring[slot ^ 1],
                                               hdr.off_blocks + (uint64_t)phys_next * hdr.block_stride,
                                               hdr.block_stride);
+                    if (use_holo) {
+                        btDmaCb = enqueue_block_dma(ioQueue, btIoFile, btRing[slot ^ 1],
+                                                    btHdr.off_blocks + (uint64_t)phys_next * btHdr.block_stride,
+                                                    btHdr.block_stride);
+                    }
+                } else {
+                    btDmaCb = nil;
                 }
 
                 H3BlockWeights bw = bind_ring_slot(ring[slot], &L, hdr.adaln_rank, hdr.quant_type);
+                if (use_holo && phys_cur < 64u) {
+                    bw.holo = (H3HoloBlockWeights){
+                        btRing[slot],
+                        (uint32_t)btHdr.layer_mode[phys_cur],
+                        (uint32_t)btHdr.layer_rank[phys_cur] * 4u
+                    };
+                }
                 if (adaptive_hires && N_kf > 0u) {
                     h3_adaln_eval_block_penta(&te, &basis, &bw.adaln, t_v, t_a, t_bg, t_kf, (__fp16 *)bufMod.contents);
                 } else if (adaptive_hires || N_kf > 0u) {
@@ -1032,7 +1119,9 @@ int main(int argc, const char **argv) {
                     engine.promptKeyStart = cur_n_act + N_audio + prompt_text_offset;
                     engine.promptKeyEnd   = cur_n_act + N_audio + T_text;
                     engine.promptQueryEnd = cur_n_act;
-                    bp = [engine runBlock:&bw hiddenStates:bufHAudio adalnModBuf:bufMod adalnIdx:bufIdxAudio
+                    H3BlockWeights bwExact = bw;
+                    bwExact.holo = (H3HoloBlockWeights){ nil, H3BT_MODE_NONE, 0u };
+                    bp = [engine runBlock:&bwExact hiddenStates:bufHAudio adalnModBuf:bufMod adalnIdx:bufIdxAudio
                                   ropeCos:bufCosAudio ropeSin:bufSinAudio
                                    seqLen:cur_sub_seq validSeqLen:cur_sub_valid pinStartCube:0u sparseTopK:0u useSummaryKV:NO applyHadamard:(hdr.apply_hadamard != 0u)];
                     engine.promptKeyStart = saved_pk0;

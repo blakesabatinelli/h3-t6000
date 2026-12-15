@@ -18,6 +18,7 @@ BIN_ENC   = $(BUILD_DIR)/h3_qwen3_enc
 BIN_VAE   = $(BUILD_DIR)/h3_vae_dec
 BIN_HOLO  = $(BUILD_DIR)/h3_holobit_bench
 BIN_QUAD  = $(BUILD_DIR)/h3_quadfabric_bench
+BIN_PACK  = $(BUILD_DIR)/h3_pack_holobit
 MLIB      = $(BUILD_DIR)/h3_kernels.metallib
 MLIB_HOLO = $(BUILD_DIR)/h3_holobit_metal.metallib
 
@@ -29,13 +30,14 @@ METAL_SRCS = \
 	src/kernels/h3_chunked_swiglu.metal \
 	src/kernels/h3_ane_bridge.metal \
 	src/kernels/qwen3_gqa.metal \
-	src/kernels/h3_vae_vit.metal
+	src/kernels/h3_vae_vit.metal \
+	src/kernels/h3_holobit_metal.metal
 
 AIR_OBJS = $(patsubst src/kernels/%.metal,$(BUILD_DIR)/%.air,$(METAL_SRCS))
 
 .PHONY: all clean run run-m1 run-m2 run-ane
 
-all: $(BIN_M1) $(BIN_M2) $(BIN_ANE) $(BIN_H3) $(BIN_ENC) $(BIN_VAE) $(MLIB)
+all: $(BIN_M1) $(BIN_M2) $(BIN_ANE) $(BIN_H3) $(BIN_ENC) $(BIN_VAE) $(BIN_PACK) $(MLIB)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -64,7 +66,7 @@ $(BUILD_DIR)/ane_probe.o: src/ane_probe.mm src/ane_probe.h src/h3_common.h | $(B
 $(BUILD_DIR)/ane_worker.o: src/ane_worker.mm src/ane_worker.h src/h3_common.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/h3_block.o: src/h3_block.mm src/h3_block.h src/adaln_cheb.h src/amx_worker.h src/ane_worker.h src/h3_common.h | $(BUILD_DIR)
+$(BUILD_DIR)/h3_block.o: src/h3_block.mm src/h3_block.h src/h3bt_format.h src/adaln_cheb.h src/amx_worker.h src/ane_worker.h src/h3_common.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/main_m1.o: src/main_m1.mm src/h3_common.h src/amx_worker.h src/io_ring.h src/ane_probe.h | $(BUILD_DIR)
@@ -76,7 +78,7 @@ $(BUILD_DIR)/main_m2.o: src/main_m2.mm src/h3_common.h src/amx_worker.h src/adal
 $(BUILD_DIR)/main_ane_spike.o: src/main_ane_spike.mm src/ane_worker.h src/amx_worker.h src/h3_common.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/h3_runner.o: src/h3_runner.mm src/h3m1_format.h src/dit_scheduler.h src/h3_block.h src/adaln_cheb.h src/h3_common.h | $(BUILD_DIR)
+$(BUILD_DIR)/h3_runner.o: src/h3_runner.mm src/h3m1_format.h src/h3bt_format.h src/dit_scheduler.h src/h3_block.h src/adaln_cheb.h src/h3_common.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/qwen3vl_stream.o: src/qwen3vl_stream.mm src/h3enc_format.h src/h3m1_format.h src/h3_common.h | $(BUILD_DIR)
@@ -117,6 +119,12 @@ $(BIN_HOLO): $(BUILD_DIR)/main_holobit_metal.o $(MLIB_HOLO)
 
 $(BIN_QUAD): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(MLIB_HOLO)
 	$(CXX) $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/main_pack_holobit.o: src/main_pack_holobit.mm src/h3m1_format.h src/h3bt_format.h src/h3_common.h | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(BIN_PACK): $(BUILD_DIR)/main_pack_holobit.o $(MLIB) $(MLIB_HOLO)
+	$(CXX) $(BUILD_DIR)/main_pack_holobit.o $(LDFLAGS) -o $@
 
 run: run-m2
 

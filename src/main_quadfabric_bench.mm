@@ -34,7 +34,7 @@
 
 struct GemmDims      { uint32_t M, N, K, ldC, accumulate; };
 struct BitPackParams { uint32_t rows, K, n_bits; float clip_sigma; };
-struct HbpgParams    { uint32_t M, N, K_words, add_base; };
+struct HbpgParams    { uint32_t M, N, K_words, add_base, ldC; };
 
 static double now_sec(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -416,7 +416,7 @@ int main(int argc, const char **argv) {
                 // Time pure BT kernel AND full SBDR slab (LR + BT)!
                 double msPure = 1e9, msFull = 1e9;
                 {
-                    HbpgParams hp0 = { M, N, KW, 0u };
+                    HbpgParams hp0 = { M, N, KW, 0u, N };
                     auto onceP = [&]() -> double {
                         id<MTLCommandBuffer> cb = [q commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -435,7 +435,7 @@ int main(int argc, const char **argv) {
                 }
                 {
                     GemmDims gd1 = { R, N, K, N, 0u }, gd2 = { M, N, R, N, 2u };
-                    HbpgParams hp1 = { M, N, KW, 1u };
+                    HbpgParams hp1 = { M, N, KW, 1u, N };
                     auto onceF = [&]() -> double {
                         id<MTLCommandBuffer> cb = [q commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -511,7 +511,7 @@ int main(int argc, const char **argv) {
 
         // Warmup all 4 fabrics!
         {
-            HbpgParams hp = { M_gpu, N, KW, 0u };
+            HbpgParams hp = { M_gpu, N, KW, 0u, N };
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:psoBt4];
@@ -529,7 +529,7 @@ int main(int argc, const char **argv) {
         // Measure standalone per-fabric speeds first
         double stGpu = 1e9, stAne = 1e9, stAmx = 1e9, stNeon = 1e9;
         for (int r = 0; r < 4; ++r) {
-            HbpgParams hp = { M_gpu, N, KW, 0u };
+            HbpgParams hp = { M_gpu, N, KW, 0u, N };
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:psoBt4];
@@ -584,7 +584,7 @@ int main(int argc, const char **argv) {
             uint32_t mG = tmodes[mi].mGpu;
             uint32_t mTot = mG + M_ane + M_amx;
             for (int r = 0; r < 5; ++r) {
-                HbpgParams hp = { mG, N, KW, 0u };
+                HbpgParams hp = { mG, N, KW, 0u, N };
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:tmodes[mi].pso];
