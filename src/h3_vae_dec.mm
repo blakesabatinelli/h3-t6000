@@ -616,7 +616,7 @@ int main(int argc, const char **argv) {
         id<MTLComputePipelineState> psoPackWTri   = load_pso(dev, lib, "vae_pack_weight_tri");
         id<MTLComputePipelineState> psoGemm64     = load_pso(dev, lib, "gemm_f16_acc32_64x64_staged");
         id<MTLComputePipelineState> psoQkRope     = load_pso(dev, lib, "vae_qk_norm_rope_hm");
-        id<MTLComputePipelineState> psoAttnD64    = load_pso(dev, lib, "vae_flash_attn_d64");
+        id<MTLComputePipelineState> psoAttnD64    = load_pso(dev, lib, "vae_flash_attn_diag_ghost_d64");
         id<MTLComputePipelineState> psoSwiGlu     = load_pso(dev, lib, "vae_swiglu_bfp_dual");
         id<MTLComputePipelineState> psoScaledAdd2 = load_pso(dev, lib, "vae_scaled_res_add2_bfp");
         id<MTLComputePipelineState> psoFinalLN    = load_pso(dev, lib, "vae_final_layernorm");
@@ -768,8 +768,8 @@ int main(int argc, const char **argv) {
         };
 
         float linGpuFrac = 0.44f;
-        float attnGpuFrac = 0.34f;
-        float attnAneFrac = aneAttnKern ? 0.30f : 0.0f;
+        float attnGpuFrac = 0.44f;
+        float attnAneFrac = aneAttnKern ? 0.26f : 0.0f;
         double sum_lin_g = 0.0, sum_lin_a = 0.0, sum_lin_n = 0.0, sum_attn_ms = 0.0;
 
         auto runSlabBatch = [&](id<MTLBuffer> blkBuf, const VaeSlabJob *slabs, uint32_t nSlabs,
@@ -1050,7 +1050,7 @@ int main(int argc, const char **argv) {
                     [enc setBuffer:bufVhm offset:0 atIndex:2];
                     [enc setBuffer:bufQ   offset:0 atIndex:3];
                     [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(gpuTasks, (S_tile + 15u) / 16u, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(gpuTasks, (S_tile + 31u) / 32u, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     [enc endEncoding]; [gpuCb commit];
 

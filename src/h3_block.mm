@@ -518,6 +518,12 @@ typedef struct {
     H3AneSlot    _ane5376Bt1;         // K=5376, OC=1792 BT-1 lockstep slot (compiled only when enableHoloBit=YES)
     H3AneSlot    _ane7168;            // K=7168, OC=896  (to_out)
     H3AneSlot    _ane1792;            // K=3584, OC=1792 (ff_down slabs)
+    // Optional V-Cycle Multigrid compressed-S lockstep ANE slots (compiled on demand via prepareMultigridAneForSeq)
+    uint32_t     _aneSeqMg;           // Compressed-S FP16 ANE seq (e.g. ~40% of S_mg)
+    uint32_t     _aneSeqMg5376;       // Compressed-S HOLO-BIT ANE seq (e.g. ~35% of S_mg)
+    H3AneSlot    _ane5376Mg;
+    H3AneSlot    _ane7168Mg;
+    H3AneSlot    _ane1792Mg;
     H3AneKernel *_aneAttn;            // Lazy-compiled Tri-Silicon Exact Dense FlashAttn-2!
     BOOL         _aneAttnTried;
     H3AneKernel *_aneAttnSparse;      // Lazy-compiled Tri-Silicon G=4 Super-Cube SVG-EAR Sparse FlashAttn-2!
@@ -777,11 +783,39 @@ typedef struct {
     }
 }
 
+- (void)prepareMultigridAneForSeq:(uint32_t)mgSeqLen {
+    if (!_aneActive || mgSeqLen < 2048u || mgSeqLen >= (_maxSeqLen * 80u) / 100u) return;
+    // Size compressed-S ANE slots to ~36% (HOLO-BIT K=5376) and ~43% (exact FP16 to_out/ff_down) -> 3-way lockstep!
+    uint32_t seqF = (((mgSeqLen * 43u) / 100u) / 64u) * 64u;
+    uint32_t seq5 = (((mgSeqLen * (_holoActive ? 35u : 43u)) / 100u) / 64u) * 64u;
+    if (seqF < 1024u) seqF = 1024u;
+    if (seq5 < 1024u) seq5 = 1024u;
+    if (seqF >= _aneSeq) return;
+    if (_ane5376Mg.kern) { h3_ane_destroy(_ane5376Mg.kern); _ane5376Mg = (H3AneSlot){}; }
+    if (_ane7168Mg.kern) { h3_ane_destroy(_ane7168Mg.kern); _ane7168Mg = (H3AneSlot){}; }
+    if (_ane1792Mg.kern) { h3_ane_destroy(_ane1792Mg.kern); _ane1792Mg = (H3AneSlot){}; }
+    BOOL ok5 = init_ane_slot(_dev, &_ane5376Mg, 2688u, 2u, 1792u, seq5) ||
+               init_ane_slot(_dev, &_ane5376Mg, 1344u, 4u, 1792u, seq5);
+    BOOL ok7 = init_ane_slot(_dev, &_ane7168Mg, 1792u, 4u, 896u,  seqF);
+    BOOL ok1 = init_ane_slot(_dev, &_ane1792Mg, 1792u, 2u, 1792u, seqF) ||
+               init_ane_slot(_dev, &_ane1792Mg, 896u,  4u, 1792u, seqF);
+    if (ok5) _aneSeqMg5376 = seq5;
+    if (ok7 && ok1) _aneSeqMg = seqF;
+    else {
+        if (_ane7168Mg.kern) { h3_ane_destroy(_ane7168Mg.kern); _ane7168Mg = (H3AneSlot){}; }
+        if (_ane1792Mg.kern) { h3_ane_destroy(_ane1792Mg.kern); _ane1792Mg = (H3AneSlot){}; }
+        _aneSeqMg = 0u;
+    }
+}
+
 - (void)dealloc {
     if (_ane5376.kern)    h3_ane_destroy(_ane5376.kern);
     if (_ane5376Bt1.kern) h3_ane_destroy(_ane5376Bt1.kern);
     if (_ane7168.kern)    h3_ane_destroy(_ane7168.kern);
     if (_ane1792.kern)    h3_ane_destroy(_ane1792.kern);
+    if (_ane5376Mg.kern)  h3_ane_destroy(_ane5376Mg.kern);
+    if (_ane7168Mg.kern)  h3_ane_destroy(_ane7168Mg.kern);
+    if (_ane1792Mg.kern)  h3_ane_destroy(_ane1792Mg.kern);
     if (_aneAttn)         h3_ane_destroy(_aneAttn);
     if (_aneAttnSparse)   h3_ane_destroy(_aneAttnSparse);
     free(_holoCpuS);
@@ -825,10 +859,17 @@ typedef struct {
 // Helper: resolve matching ANE dynamic slot for (kSub, nSlab)
 - (H3AneSlot *)resolveAneSlot:(uint32_t)mAne kSub:(uint32_t)kSub nSlab:(uint32_t)nSlab {
     if (mAne > 0u && _aneActive) {
-        if (kSub == H3_HIDDEN_SIZE && nSlab == _ane5376.oc && mAne == _ane5376.seq)        return &_ane5376;
-        else if (kSub == H3_HIDDEN_SIZE && _ane5376Bt1.kern && nSlab == _ane5376Bt1.oc && mAne == _ane5376Bt1.seq) return &_ane5376Bt1;
-        else if (kSub == H3_ATTN_INNER_DIM && nSlab == _ane7168.oc && mAne == _ane7168.seq) return &_ane7168;
-        else if (kSub == (_ane1792.ic_chunk * _ane1792.k_chunks) && nSlab == _ane1792.oc && mAne == _ane1792.seq) return &_ane1792;
+        if (kSub == H3_HIDDEN_SIZE) {
+            if (nSlab == _ane5376.oc && mAne == _ane5376.seq)                       return &_ane5376;
+            if (_ane5376Bt1.kern && nSlab == _ane5376Bt1.oc && mAne == _ane5376Bt1.seq) return &_ane5376Bt1;
+            if (_ane5376Mg.kern  && nSlab == _ane5376Mg.oc  && mAne == _ane5376Mg.seq)  return &_ane5376Mg;
+        } else if (kSub == H3_ATTN_INNER_DIM) {
+            if (nSlab == _ane7168.oc && mAne == _ane7168.seq)                       return &_ane7168;
+            if (_ane7168Mg.kern  && nSlab == _ane7168Mg.oc  && mAne == _ane7168Mg.seq)  return &_ane7168Mg;
+        } else if (kSub == (_ane1792.ic_chunk * _ane1792.k_chunks)) {
+            if (nSlab == _ane1792.oc && mAne == _ane1792.seq)                       return &_ane1792;
+            if (_ane1792Mg.kern  && nSlab == _ane1792Mg.oc  && mAne == _ane1792Mg.seq)  return &_ane1792Mg;
+        }
     }
     return NULL;
 }
@@ -1348,21 +1389,39 @@ typedef struct {
     const double t_start = h3_now_sec();
     const uint32_t attnSeq = (validSeqLen > 0u && validSeqLen <= seqLen) ? validSeqLen : seqLen;
 
+    // Pick best ANE sequence slot so ANE NEVER steals >52% of a compressed sequence!
+    uint32_t pickAneFp16 = _aneSeq;
+    if (_aneSeqMg > 0u && seqLen < (_maxSeqLen * 80u) / 100u) {
+        pickAneFp16 = _aneSeqMg;
+    } else if (pickAneFp16 > (seqLen * 55u) / 100u) {
+        pickAneFp16 = 0u; // Dual-Silicon GPU+AMX is faster than an oversized ANE slot!
+    }
+
     uint32_t mGpu = 0, mAne = 0, mAmx = 0;
-    [self computeSplits:seqLen aneSeq:_aneSeq gpuFrac:_linGpuFrac alignM:64u mGpu:&mGpu mAne:&mAne mAmx:&mAmx];
+    [self computeSplits:seqLen aneSeq:pickAneFp16 gpuFrac:_linGpuFrac alignM:64u mGpu:&mGpu mAne:&mAne mAmx:&mAmx];
     const uint32_t mRowEnd = mGpu + mAne; // GPU + ANE both read row-major!
 
     // HOLO-BIT K=5376 stages (QKV + Gate/Up = 70% of linear FLOPs) get their own lockstep ANE/GPU/AMX split!
     const BOOL wantHolo = (_holoActive && w->holo.buf != nil && w->holo.mode != H3BT_MODE_NONE);
     uint32_t mGpu5376 = mGpu, mAne5376 = mAne, mAmx5376 = mAmx;
     if (wantHolo) {
-        const uint32_t align5  = (w->holo.mode == H3BT_MODE_BT1) ? 128u : 64u;
-        const float frac5      = (w->holo.mode == H3BT_MODE_BT1) ? _linGpuFracBt1 : _linGpuFracHolo;
-        const uint32_t aneSeq5 = (w->holo.mode == H3BT_MODE_BT1) ? _aneSeq5376Bt1 : _aneSeq5376;
+        const uint32_t align5 = (w->holo.mode == H3BT_MODE_BT1) ? 128u : 64u;
+        const float frac5     = (w->holo.mode == H3BT_MODE_BT1) ? _linGpuFracBt1 : _linGpuFracHolo;
+        uint32_t aneSeq5      = (w->holo.mode == H3BT_MODE_BT1) ? _aneSeq5376Bt1 : _aneSeq5376;
+        if (_aneSeqMg5376 > 0u && seqLen < (_maxSeqLen * 80u) / 100u) {
+            aneSeq5 = _aneSeqMg5376;
+        } else if (aneSeq5 > (seqLen * 48u) / 100u) {
+            if (_ane5376Bt1.kern && _aneSeq5376Bt1 <= (seqLen * 48u) / 100u && seqLen >= _aneSeq5376Bt1 + 512u)
+                aneSeq5 = _aneSeq5376Bt1;
+            else
+                aneSeq5 = 0u;
+        }
         [self computeSplits:seqLen aneSeq:aneSeq5 gpuFrac:frac5 alignM:align5
                        mGpu:&mGpu5376 mAne:&mAne5376 mAmx:&mAmx5376];
     } else if (_aneActive && _aneSeq5376 != _aneSeq) {
-        [self computeSplits:seqLen aneSeq:_aneSeq5376 gpuFrac:_linGpuFrac alignM:64u
+        uint32_t s5 = (_aneSeqMg5376 > 0u && seqLen < (_maxSeqLen * 80u) / 100u) ? _aneSeqMg5376 : _aneSeq5376;
+        if (s5 > (seqLen * 55u) / 100u) s5 = 0u;
+        [self computeSplits:seqLen aneSeq:s5 gpuFrac:_linGpuFrac alignM:64u
                        mGpu:&mGpu5376 mAne:&mAne5376 mAmx:&mAmx5376];
     }
     const BOOL useHolo = (wantHolo && mGpu5376 >= 512u);
@@ -1556,7 +1615,9 @@ typedef struct {
         const H3AmxPromptGain *pgPtr = (promptBiasLog2e != 0.0f && _promptKeyStart < _promptKeyEnd) ? &pg : NULL;
 
         if (sparseTopK == 0u) {
-            const BOOL useAneAttn = (_aneAttn != NULL && _enableAneAttn && attnSeq >= 4096u && attnSeq <= _maxSeqLen);
+            // Only invoke full-S compiled _aneAttn when attnSeq is near _maxSeqLen (avoid padded ANE waste on compressed sequences!)
+            const BOOL useAneAttn = (_aneAttn != NULL && _enableAneAttn && attnSeq >= 4096u &&
+                                     attnSeq >= (_maxSeqLen * 3u) / 4u && attnSeq <= _maxSeqLen);
 
             // Co-Execute Exact Dense FlashAttention-2 across GPU + Direct ANE + Dual-AMX!
             uint32_t hAne = useAneAttn ? _attnAneHeads : 0u;

@@ -19,6 +19,7 @@ BIN_VAE   = $(BUILD_DIR)/h3_vae_dec
 BIN_HOLO  = $(BUILD_DIR)/h3_holobit_bench
 BIN_QUAD  = $(BUILD_DIR)/h3_quadfabric_bench
 BIN_PACK  = $(BUILD_DIR)/h3_pack_holobit
+BIN_UP    = $(BUILD_DIR)/h3_upscale
 MLIB      = $(BUILD_DIR)/h3_kernels.metallib
 MLIB_HOLO = $(BUILD_DIR)/h3_holobit_metal.metallib
 
@@ -31,13 +32,14 @@ METAL_SRCS = \
 	src/kernels/h3_ane_bridge.metal \
 	src/kernels/qwen3_gqa.metal \
 	src/kernels/h3_vae_vit.metal \
-	src/kernels/h3_holobit_metal.metal
+	src/kernels/h3_holobit_metal.metal \
+	src/kernels/h3_span_vsr.metal
 
 AIR_OBJS = $(patsubst src/kernels/%.metal,$(BUILD_DIR)/%.air,$(METAL_SRCS))
 
 .PHONY: all clean run run-m1 run-m2 run-ane
 
-all: $(BIN_M1) $(BIN_M2) $(BIN_ANE) $(BIN_H3) $(BIN_ENC) $(BIN_VAE) $(BIN_PACK) $(MLIB)
+all: $(BIN_M1) $(BIN_M2) $(BIN_ANE) $(BIN_H3) $(BIN_ENC) $(BIN_VAE) $(BIN_PACK) $(BIN_UP) $(MLIB)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -47,6 +49,9 @@ $(BUILD_DIR)/%.air: src/kernels/%.metal | $(BUILD_DIR)
 
 $(MLIB): $(AIR_OBJS)
 	$(METALLIB) $(AIR_OBJS) -o $@
+
+$(BUILD_DIR)/amx_kernels.o: src/amx_kernels.S | $(BUILD_DIR)
+	$(CC) -O3 -mcpu=apple-m1 -c $< -o $@
 
 $(BUILD_DIR)/amx_worker.o: src/amx_worker.c src/amx_worker.h src/h3_common.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -87,22 +92,22 @@ $(BUILD_DIR)/qwen3vl_stream.o: src/qwen3vl_stream.mm src/h3enc_format.h src/h3m1
 $(BUILD_DIR)/h3_vae_dec.o: src/h3_vae_dec.mm src/amx_worker.h src/ane_worker.h src/h3_common.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
-$(BIN_M1): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/io_ring.o $(BUILD_DIR)/ane_probe.o $(BUILD_DIR)/main_m1.o
+$(BIN_M1): $(BUILD_DIR)/amx_kernels.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/io_ring.o $(BUILD_DIR)/ane_probe.o $(BUILD_DIR)/main_m1.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
-$(BIN_M2): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/adaln_cheb.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/h3_block.o $(BUILD_DIR)/main_m2.o
+$(BIN_M2): $(BUILD_DIR)/amx_kernels.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/adaln_cheb.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/h3_block.o $(BUILD_DIR)/main_m2.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
-$(BIN_ANE): $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_ane_spike.o
+$(BIN_ANE): $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/amx_kernels.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_ane_spike.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
-$(BIN_H3): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/adaln_cheb.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/dit_scheduler.o $(BUILD_DIR)/h3_block.o $(BUILD_DIR)/h3_runner.o
+$(BIN_H3): $(BUILD_DIR)/amx_kernels.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/adaln_cheb.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/dit_scheduler.o $(BUILD_DIR)/h3_block.o $(BUILD_DIR)/h3_runner.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
 $(BIN_ENC): $(BUILD_DIR)/qwen3vl_stream.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
-$(BIN_VAE): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/h3_vae_dec.o
+$(BIN_VAE): $(BUILD_DIR)/amx_kernels.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/ane_worker.o $(BUILD_DIR)/h3_vae_dec.o
 	$(CXX) $^ $(LDFLAGS) -o $@
 
 $(MLIB_HOLO): $(BUILD_DIR)/h3_holobit_metal.air
@@ -117,14 +122,20 @@ $(BUILD_DIR)/main_quadfabric_bench.o: src/main_quadfabric_bench.mm src/amx_worke
 $(BIN_HOLO): $(BUILD_DIR)/main_holobit_metal.o $(MLIB_HOLO)
 	$(CXX) $(BUILD_DIR)/main_holobit_metal.o $(LDFLAGS) -o $@
 
-$(BIN_QUAD): $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(MLIB_HOLO)
-	$(CXX) $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(LDFLAGS) -o $@
+$(BIN_QUAD): $(BUILD_DIR)/amx_kernels.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(MLIB_HOLO)
+	$(CXX) $(BUILD_DIR)/amx_kernels.o $(BUILD_DIR)/amx_worker.o $(BUILD_DIR)/main_quadfabric_bench.o $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/main_pack_holobit.o: src/main_pack_holobit.mm src/h3m1_format.h src/h3bt_format.h src/h3_common.h | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
 
 $(BIN_PACK): $(BUILD_DIR)/main_pack_holobit.o $(MLIB) $(MLIB_HOLO)
 	$(CXX) $(BUILD_DIR)/main_pack_holobit.o $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/h3_upscale_metal.o: src/h3_upscale_metal.mm | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(BIN_UP): $(BUILD_DIR)/h3_upscale_metal.o $(MLIB)
+	$(CXX) $(BUILD_DIR)/h3_upscale_metal.o $(LDFLAGS) -o $@
 
 run: run-m2
 

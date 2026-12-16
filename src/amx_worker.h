@@ -22,11 +22,17 @@ void h3_amx_gemm_f16_packed(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *
                             uint32_t M, uint32_t N, uint32_t K, int num_threads);
 
 // K-Chunked FP16->FP32 AMX_FMA16 GEMM on packed B_pack[N/64, K, 64] with output row stride ldC:
-//   Runs 512-step chunks at full 5 TFLOPS FP16 speed, then flushes each 32x64 tile
-//   into an L1D-resident FP32 NEON accumulator -> ~4.8 TFLOPS with ~10x lower error!
+//   Backed by pure hand-scheduled double-buffered AArch64 + AMX .S assembly (src/amx_kernels.S)!
 void h3_amx_gemm_f16_kchunk(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *C,
                             uint32_t M, uint32_t N, uint32_t K, uint32_t ldC,
                             int accumulate, int num_threads);
+
+// Pure AArch64 + undocumented AMX_MATINT (op=20, bit 50: 2,048 i8 MACs/inst!) INT8 GEMM:
+//   A_i8[M/32, K, 32], B_i8[N/64, K, 64], per-row a_scale[M], per-col b_scale[N] -> fp16 C[M, ldC]!
+void h3_amx_gemm_i8_matint(const int8_t *A_i8, const float *a_scale,
+                           const int8_t *B_i8, const float *b_scale,
+                           __fp16 *C, uint32_t M, uint32_t N, uint32_t K,
+                           uint32_t ldC, uint32_t k_chunk, int accumulate, int num_threads);
 
 // Bare-metal Dual-Cluster AMX_FMA16 GEMM (FP32 accumulate via bit 62 + STZI, 32x32 tiles)
 void h3_amx_gemm_f16_acc32(const __fp16 *A_pack, const __fp16 *B, float *C_f32,

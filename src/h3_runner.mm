@@ -284,6 +284,8 @@ static void print_usage(const char *prog) {
     printf("  --seed <N>               Deterministic RNG seed [default: 42]\n");
     printf("  --holobit <path>         HOLO-BIT / Balanced-Ternary .h3bt side-car (auto-detects <model>.h3bt)\n");
     printf("  --no-holobit             Disable HOLO-BIT even if <model>.h3bt exists alongside <model>.h3m1\n");
+    printf("  --merge-pct <0..75>      Differential 3D-Morton V-Cycle Multigrid token compression pct [default: 0]\n");
+    printf("  --merge-in <L>           V-Cycle restrict layer (default: 4)  --merge-out <L> prolong layer (default: 45)\n");
     printf("  --no-ane                 Disable Direct ANE (GPU+AMX fallback)\n");
 }
 
@@ -312,6 +314,9 @@ int main(int argc, const char **argv) {
         BOOL use_ane_attn = YES;
         const char *holobit_path = NULL;
         int no_holobit = 0;
+        uint32_t merge_pct = 0u;   // Differential 3D-Morton V-Cycle Multigrid compression (0=off, 1..75%)
+        uint32_t merge_in  = 4u;   // Restrict after layer merge_in - 1 (layers 0..merge_in-1 full res!)
+        uint32_t merge_out = 45u;  // Prolongate after layer merge_out (layers merge_out+1..49 full res!)
 
         int debug_layers = 0;
         // fl2va keyframes: conditioning rows that are fed every step and never updated
@@ -359,6 +364,9 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--dense-attn") == 0)                    dense_attn  = 1;
             else if (strcmp(argv[i], "--holobit") == 0       && i + 1 < argc) holobit_path = argv[++i];
             else if (strcmp(argv[i], "--no-holobit") == 0)                    no_holobit  = 1;
+            else if (strcmp(argv[i], "--merge-pct") == 0     && i + 1 < argc) merge_pct   = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--merge-in") == 0      && i + 1 < argc) merge_in    = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--merge-out") == 0     && i + 1 < argc) merge_out   = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--no-ane") == 0)                        use_ane     = NO;
             else if (strcmp(argv[i], "--no-ane-attn") == 0)                   use_ane_attn = NO;
             else if (strcmp(argv[i], "--debug") == 0)                         debug_layers = 1;
@@ -651,6 +659,10 @@ int main(int argc, const char **argv) {
         double t_init0 = h3_now_sec();
         H3BlockEngine *engine = [[H3BlockEngine alloc] initWithDevice:dev library:lib maxSeqLen:fullL.seq_len enableAne:use_ane enableHoloBit:use_holo];
         if (use_holo) [engine setHoloSgnBits:btHdr.sgn_bits];
+        if (merge_pct > 0u) {
+            uint32_t estMgSeq = (((fullL.num_video * (100u - merge_pct)) / 100u + N_audio + T_text + fullL.num_keyframe_rows + 63u) / 64u) * 64u;
+            [engine prepareMultigridAneForSeq:estMgSeq];
+        }
         engine.enableAneAttn = use_ane_attn;
         // AdaLN slots: 3 (base), 4 (adaptive hires OR keyframes), 5 (keyframe-anchored adaptive hires!)
         engine.modSlots = (adaptive_hires && fullL.num_keyframe_rows > 0u) ? 5u
@@ -688,9 +700,9 @@ int main(int argc, const char **argv) {
                mode_b ? "B (Stack)" : "A (Exact-Grid)", init_vid ? " [HIRES]" : "",
                (engine.modSlots == 5u) ? " [PENTA-5SLOT]" : (adaptive_hires ? " [ADAPTIVE-4SLOT]" : ""),
                (unsigned long long)seed, prompt_gain, noise_corr, riflex ? "ON" : "OFF", use_ear ? "SVG-EAR" : "DROP");
-        if (coarse_steps > 0u || reuse_end > 0u) {
-            printf(" | coarse=%u(tap=%.1f) reuse=%u(act=%u%% td=%.2f)",
-                   coarse_steps, coarse_taper, reuse_end, active_pct, taylor_damping);
+        if (coarse_steps > 0u || reuse_end > 0u || merge_pct > 0u) {
+            printf(" | coarse=%u(tap=%.1f) reuse=%u(act=%u%% td=%.2f) mg=%u%%(L%u..%u)",
+                   coarse_steps, coarse_taper, reuse_end, active_pct, taylor_damping, merge_pct, merge_in, merge_out);
         }
         printf(" | Init RSS=%.2f GiB\n\n", current_phys_footprint_gib());
 
@@ -878,6 +890,19 @@ int main(int argc, const char **argv) {
         float *vel_vid       = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         float *vel_aud       = (float *)h3_alloc_aligned(64, (size_t)N_audio * H3_AUDIO_CHANNELS * 4u);
 
+        if (merge_pct > 75u) merge_pct = 75u;
+        if (merge_in >= merge_out || merge_out >= hdr.logical_layers) { merge_in = 4u; merge_out = 45u; }
+
+        // Differential 3D-Morton V-Cycle Multigrid scratch (only allocated when --merge-pct > 0!)
+        id<MTLBuffer> bufHMg   = (merge_pct > 0u) ? [dev newBufferWithLength:(size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufIdxMg = (merge_pct > 0u) ? [dev newBufferWithLength:fullL.seq_len options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufCosMg = (merge_pct > 0u) ? [dev newBufferWithLength:(size_t)fullL.seq_len * 96u * 4u options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> bufSinMg = (merge_pct > 0u) ? [dev newBufferWithLength:(size_t)fullL.seq_len * 96u * 4u options:MTLResourceStorageModeShared] : nil;
+        float    *mg_delta     = (merge_pct > 0u) ? (float    *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_HIDDEN_SIZE * 4u) : NULL;
+        uint32_t *mg_grp_of    = (merge_pct > 0u) ? (uint32_t *)h3_alloc_aligned(64, (size_t)fullL.num_video * sizeof(uint32_t)) : NULL;
+        uint8_t  *mg_merged_q  = (merge_pct > 0u) ? (uint8_t  *)calloc(fullL.num_video / 4u + 1u, 1u) : NULL;
+        uint8_t  *mg_merged_p  = (merge_pct > 0u) ? (uint8_t  *)calloc(fullL.num_video / 2u + 1u, 1u) : NULL;
+
         H3TaylorCache tcache = {};
         float    *hStageSnap = NULL;
         uint32_t *act_idx    = NULL;
@@ -1019,6 +1044,9 @@ int main(int argc, const char **argv) {
             double sum_dma_ms = 0.0, sum_attn_ms = 0.0, sum_attn_g = 0.0, sum_attn_a = 0.0, sum_attn_n = 0.0;
             double sum_lin_g = 0.0, sum_lin_a = 0.0, sum_lin_n = 0.0;
             uint32_t last_hgpu = H3_NUM_HEADS, last_hane = 0u;
+            // V-Cycle Multigrid per-step state (active on full-res non-taylor-skip steps when merge_pct > 0)
+            const int step_mg = (merge_pct > 0u && !step_coarse && !step_taylor_skip && NV >= 512u);
+            uint32_t mg_NV = NV, mg_valid = validS, mg_S = S, mg_pin_cube = pinStartCube, mg_topk = topk;
             id<MTLIOCommandBuffer> dmaCb   = enqueue_block_dma(ioQueue, ioFile, ring[0], hdr.off_blocks, hdr.block_stride);
             id<MTLIOCommandBuffer> btDmaCb = use_holo ? enqueue_block_dma(ioQueue, btIoFile, btRing[0], btHdr.off_blocks, btHdr.block_stride) : nil;
 
@@ -1137,6 +1165,201 @@ int main(int argc, const char **argv) {
                                    H3_HIDDEN_SIZE * sizeof(float));
                         }
                         memcpy(fullH + (size_t)NV * H3_HIDDEN_SIZE, subH + (size_t)cur_n_act * H3_HIDDEN_SIZE,
+                               (size_t)validAT * H3_HIDDEN_SIZE * sizeof(float));
+                    }
+                } else if (step_mg && l >= merge_in && l <= merge_out) {
+                    if (l == merge_in) {
+                        // Differential 3D-Morton V-Cycle Restriction:
+                        //   Merge ONLY the smoothest adjacent 3D Morton pairs (and quads if merge_pct > 45),
+                        //   preserving exact high-frequency residual delta_m = x_m - mean_g and exact unit-norm midpoint RoPE!
+                        const float *hFull = (const float *)bufH.contents;
+                        const uint32_t nQuads = NV / 4u;
+                        const uint32_t nPairs = NV / 2u;
+                        memset(mg_merged_q, 0, nQuads);
+                        memset(mg_merged_p, 0, nPairs);
+
+                        typedef struct { float err; uint32_t idx; } MgScore;
+                        const uint32_t dropTarget = (NV * merge_pct) / 100u;
+                        uint32_t dropped = 0u;
+
+                        // Pass 1 (only when merge_pct > 45): score & merge smoothest 2x2 Morton quads (each drops 3 tokens!)
+                        if (merge_pct > 45u && nQuads > 0u) {
+                            MgScore *qs = (MgScore *)malloc((size_t)nQuads * sizeof(MgScore));
+                            dispatch_apply(nQuads, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t q_sz) {
+                                uint32_t q = (uint32_t)q_sz;
+                                uint32_t m0 = q * 4u;
+                                uint8_t tag0 = CurL->token_tags[m0];
+                                if (CurL->token_tags[m0+1] != tag0 || CurL->token_tags[m0+2] != tag0 || CurL->token_tags[m0+3] != tag0) {
+                                    qs[q] = (MgScore){ 1e9f, q };
+                                    return;
+                                }
+                                const float *x0 = hFull + (size_t)(m0+0)*H3_HIDDEN_SIZE;
+                                const float *x1 = hFull + (size_t)(m0+1)*H3_HIDDEN_SIZE;
+                                const float *x2 = hFull + (size_t)(m0+2)*H3_HIDDEN_SIZE;
+                                const float *x3 = hFull + (size_t)(m0+3)*H3_HIDDEN_SIZE;
+                                double mn2 = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                                for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) {
+                                    double mu = 0.25 * ((double)x0[d] + x1[d] + x2[d] + x3[d]);
+                                    mn2 += mu * mu;
+                                    double e0 = x0[d] - mu, e1 = x1[d] - mu, e2 = x2[d] - mu, e3 = x3[d] - mu;
+                                    d0 += e0*e0; d1 += e1*e1; d2 += e2*e2; d3 += e3*e3;
+                                }
+                                double mx = fmax(fmax(d0, d1), fmax(d2, d3));
+                                qs[q] = (MgScore){ (float)sqrt(mx / (mn2 + 1e-12)), q };
+                            });
+                            auto cmp_mg = [](const void *a, const void *b) -> int {
+                                float ea = ((const MgScore *)a)->err, eb = ((const MgScore *)b)->err;
+                                return (ea < eb) ? -1 : ((ea > eb) ? 1 : 0);
+                            };
+                            qsort(qs, nQuads, sizeof(MgScore), cmp_mg);
+                            uint32_t qNeed = (dropTarget > nPairs) ? ((dropTarget - nPairs + 1u) / 2u) : 0u;
+                            if (qNeed > nQuads) qNeed = nQuads;
+                            for (uint32_t i = 0; i < qNeed && qs[i].err < 1e8f; ++i) {
+                                mg_merged_q[qs[i].idx] = 1u;
+                                dropped += 3u;
+                            }
+                            free(qs);
+                        }
+
+                        // Pass 2: score & merge smoothest remaining Morton pairs (each drops 1 token!)
+                        if (dropped < dropTarget && nPairs > 0u) {
+                            MgScore *ps = (MgScore *)malloc((size_t)nPairs * sizeof(MgScore));
+                            dispatch_apply(nPairs, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t p_sz) {
+                                uint32_t p = (uint32_t)p_sz;
+                                if ((p / 2u) < nQuads && mg_merged_q[p / 2u]) {
+                                    ps[p] = (MgScore){ 1e9f, p };
+                                    return;
+                                }
+                                uint32_t m0 = p * 2u;
+                                if (CurL->token_tags[m0] != CurL->token_tags[m0 + 1u]) {
+                                    ps[p] = (MgScore){ 1e9f, p };
+                                    return;
+                                }
+                                const float *x0 = hFull + (size_t)m0 * H3_HIDDEN_SIZE;
+                                const float *x1 = hFull + (size_t)(m0 + 1u) * H3_HIDDEN_SIZE;
+                                double diff2 = 0.0, sum2 = 0.0;
+                                for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) {
+                                    double a = x0[d], b = x1[d];
+                                    double df = a - b, sm = a + b;
+                                    diff2 += df * df; sum2 += sm * sm;
+                                }
+                                ps[p] = (MgScore){ (float)sqrt(diff2 / (sum2 + 1e-12)), p };
+                            });
+                            auto cmp_mg = [](const void *a, const void *b) -> int {
+                                float ea = ((const MgScore *)a)->err, eb = ((const MgScore *)b)->err;
+                                return (ea < eb) ? -1 : ((ea > eb) ? 1 : 0);
+                            };
+                            qsort(ps, nPairs, sizeof(MgScore), cmp_mg);
+                            uint32_t pNeed = dropTarget - dropped;
+                            for (uint32_t i = 0; i < nPairs && pNeed > 0u && ps[i].err < 1e8f; ++i) {
+                                mg_merged_p[ps[i].idx] = 1u;
+                                dropped++;
+                                pNeed--;
+                            }
+                            free(ps);
+                        }
+
+                        // Build compact merged video stream + exact differential deltas + unit-norm circular-mean RoPE!
+                        float   *hMg   = (float   *)bufHMg.contents;
+                        uint8_t *idxMg = (uint8_t *)bufIdxMg.contents;
+                        float   *cosMg = (float   *)bufCosMg.contents;
+                        float   *sinMg = (float   *)bufSinMg.contents;
+                        mg_NV = 0u;
+                        uint32_t m = 0u;
+                        while (m < NV) {
+                            uint32_t cnt = 1u;
+                            if ((m & 3u) == 0u && (m / 4u) < nQuads && mg_merged_q[m / 4u])      cnt = 4u;
+                            else if ((m & 1u) == 0u && (m / 2u) < nPairs && mg_merged_p[m / 2u]) cnt = 2u;
+
+                            uint32_t g = mg_NV++;
+                            float *dst = hMg + (size_t)g * H3_HIDDEN_SIZE;
+                            if (cnt == 1u) {
+                                mg_grp_of[m] = g;
+                                memcpy(dst, hFull + (size_t)m * H3_HIDDEN_SIZE, H3_HIDDEN_SIZE * sizeof(float));
+                                memset(mg_delta + (size_t)m * H3_HIDDEN_SIZE, 0, H3_HIDDEN_SIZE * sizeof(float));
+                                idxMg[g] = CurL->token_tags[m];
+                                memcpy(cosMg + (size_t)g * 96u, CurL->rope_cos + (size_t)m * 96u, 96u * sizeof(float));
+                                memcpy(sinMg + (size_t)g * 96u, CurL->rope_sin + (size_t)m * 96u, 96u * sizeof(float));
+                            } else {
+                                const float invC = 1.0f / (float)cnt;
+                                memset(dst, 0, H3_HIDDEN_SIZE * sizeof(float));
+                                for (uint32_t j = 0; j < cnt; ++j) {
+                                    mg_grp_of[m + j] = g;
+                                    const float *xj = hFull + (size_t)(m + j) * H3_HIDDEN_SIZE;
+                                    for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dst[d] += xj[d];
+                                }
+                                for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dst[d] *= invC;
+                                for (uint32_t j = 0; j < cnt; ++j) {
+                                    const float *xj = hFull + (size_t)(m + j) * H3_HIDDEN_SIZE;
+                                    float *dj = mg_delta + (size_t)(m + j) * H3_HIDDEN_SIZE;
+                                    for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dj[d] = xj[d] - dst[d];
+                                }
+                                idxMg[g] = CurL->token_tags[m];
+                                float *cg = cosMg + (size_t)g * 96u;
+                                float *sg = sinMg + (size_t)g * 96u;
+                                for (uint32_t k = 0; k < 96u; ++k) {
+                                    float cs = 0.0f, ss = 0.0f;
+                                    for (uint32_t j = 0; j < cnt; ++j) {
+                                        cs += CurL->rope_cos[(size_t)(m + j) * 96u + k];
+                                        ss += CurL->rope_sin[(size_t)(m + j) * 96u + k];
+                                    }
+                                    float nrm = sqrtf(cs * cs + ss * ss);
+                                    if (nrm > 1e-4f) { cg[k] = cs / nrm; sg[k] = ss / nrm; }
+                                    else { cg[k] = CurL->rope_cos[(size_t)m * 96u + k]; sg[k] = CurL->rope_sin[(size_t)m * 96u + k]; }
+                                }
+                            }
+                            m += cnt;
+                        }
+                        mg_valid = mg_NV + validAT;
+                        mg_S     = ((mg_valid + 63u) / 64u) * 64u;
+                        memcpy(hMg + (size_t)mg_NV * H3_HIDDEN_SIZE, hFull + (size_t)NV * H3_HIDDEN_SIZE, (size_t)validAT * H3_HIDDEN_SIZE * sizeof(float));
+                        memcpy(idxMg + mg_NV, CurL->token_tags + NV, validAT);
+                        memcpy(cosMg + (size_t)mg_NV * 96u, CurL->rope_cos + (size_t)NV * 96u, (size_t)validAT * 96u * sizeof(float));
+                        memcpy(sinMg + (size_t)mg_NV * 96u, CurL->rope_sin + (size_t)NV * 96u, (size_t)validAT * 96u * sizeof(float));
+                        if (mg_S > mg_valid) {
+                            memset(hMg + (size_t)mg_valid * H3_HIDDEN_SIZE, 0, (size_t)(mg_S - mg_valid) * H3_HIDDEN_SIZE * sizeof(float));
+                            memset(idxMg + mg_valid, 1, mg_S - mg_valid);
+                            memset(cosMg + (size_t)mg_valid * 96u, 0, (size_t)(mg_S - mg_valid) * 96u * sizeof(float));
+                            memset(sinMg + (size_t)mg_valid * 96u, 0, (size_t)(mg_S - mg_valid) * 96u * sizeof(float));
+                        }
+                        uint32_t mgRealCubes = (mg_valid + 63u) / 64u;
+                        mg_pin_cube = mg_NV / 64u;
+                        mg_topk = 0u;
+                        if (!dense_attn && allow_sparse_step && mgRealCubes > 48u && eff_pct > 0u && eff_pct < 100u) {
+                            uint32_t pCnt = (mgRealCubes > mg_pin_cube ? (mgRealCubes - mg_pin_cube) : 0u) + 3u;
+                            mg_topk = (uint32_t)((mgRealCubes * eff_pct + 99u) / 100u);
+                            if (mg_topk < pCnt + 16u) mg_topk = pCnt + 16u;
+                            if (mg_topk >= mgRealCubes) mg_topk = 0u;
+                        }
+                    }
+
+                    uint32_t saved_pk0 = engine.promptKeyStart, saved_pk1 = engine.promptKeyEnd, saved_pqe = engine.promptQueryEnd;
+                    engine.promptKeyStart = mg_NV + N_audio + prompt_text_offset;
+                    engine.promptKeyEnd   = mg_NV + N_audio + T_text;
+                    engine.promptQueryEnd = mg_NV;
+                    bp = [engine runBlock:&bw hiddenStates:bufHMg adalnModBuf:bufMod adalnIdx:bufIdxMg
+                                  ropeCos:bufCosMg ropeSin:bufSinMg
+                                   seqLen:mg_S validSeqLen:mg_valid pinStartCube:mg_pin_cube
+                               sparseTopK:mg_topk useSummaryKV:(use_ear && mg_topk > 0u)
+                            applyHadamard:(hdr.apply_hadamard != 0u)];
+                    engine.promptKeyStart = saved_pk0;
+                    engine.promptKeyEnd   = saved_pk1;
+                    engine.promptQueryEnd = saved_pqe;
+
+                    if (l == merge_out) {
+                        // Differential Prolongation: x_m^out = mean_g^out + delta_m = x_m^in + (mean_g^out - mean_g^in)!
+                        float *hFull = (float *)bufH.contents;
+                        const float *hMg = (const float *)bufHMg.contents;
+                        const uint32_t *gOf = mg_grp_of;
+                        const float *dlt = mg_delta;
+                        dispatch_apply(NV, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t m_sz) {
+                            uint32_t m = (uint32_t)m_sz;
+                            const float *mgRow = hMg + (size_t)gOf[m] * H3_HIDDEN_SIZE;
+                            const float *dmRow = dlt + (size_t)m * H3_HIDDEN_SIZE;
+                            float *dst = hFull + (size_t)m * H3_HIDDEN_SIZE;
+                            for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dst[d] = mgRow[d] + dmRow[d];
+                        });
+                        memcpy(hFull + (size_t)NV * H3_HIDDEN_SIZE, hMg + (size_t)mg_NV * H3_HIDDEN_SIZE,
                                (size_t)validAT * H3_HIDDEN_SIZE * sizeof(float));
                     }
                 } else {
@@ -1415,6 +1638,7 @@ int main(int argc, const char **argv) {
         printf("\n[h3_t6000] Finished %u steps in %.1f s (%.2f min) | %.1f eff tok/s | Peak RSS=%.2f GiB\n",
                steps, total_sec, total_sec / 60.0, ((double)fullL.seq_len * steps) / total_sec, peak_rss);
 
+        free(mg_delta); free(mg_grp_of); free(mg_merged_q); free(mg_merged_p);
         free(hStageSnap); free(act_idx); free(act_mask); h3_taylor_cache_free(&tcache);
         h3_layout_free(&fullL); h3_layout_free(&coarseL);
         free(vid_eps_raster); free(vid_x_raster); free(vid_x_coarse); free(aud_x);

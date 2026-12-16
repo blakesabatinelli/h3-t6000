@@ -339,11 +339,15 @@ void h3_amx_gemm_f16_packed(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *
     run_amx_f16_dispatch(A_pack, B_pack, C, M, N, K, num_threads, 1);
 }
 
+// External pure AArch64 + Apple AMX v2 + NEON assembly micro-kernels (src/amx_kernels.S)
+extern void h3_amx_f16_kchunk_tile_asm(const __fp16 *a_tile, const __fp16 *b_panel,
+                                       float *acc_f32, uint32_t K, __fp16 *tmp_f16);
+extern void h3_amx_matint_i8_kchunk_tile_asm(const int8_t *a_tile, const int8_t *b_panel,
+                                             float *acc_f32, uint32_t K, uint32_t k_chunk,
+                                             int16_t *tmp_i16);
+
 // ============================================================================
-// Worker 1B: K-Chunked FP16->FP32 AMX_FMA16 GEMM (K_CHUNK = 512)
-//   Executes 512 K-steps per chunk at full ~5 TFLOPS FP16 AMX rate, then
-//   flushes the 32x64 FP16 partial sum into an L1D-resident FP32 NEON
-//   accumulator -> keeps ~4.7+ TFLOPS while cutting K=5376 error by ~10x!
+// Worker 1B: Pure .S Assembly Double-Buffered K-Chunked FP16->FP32 AMX_FMA16 GEMM
 // ============================================================================
 static void *amx_f16_kchunk_thread(void *arg) {
     AmxF16Job *job = (AmxF16Job *)arg;
@@ -352,7 +356,6 @@ static void *amx_f16_kchunk_thread(void *arg) {
     const uint32_t N = job->N;
     const uint32_t K = job->K;
     const uint32_t ntiles = N / 64u;
-    const uint32_t K_CHUNK = 512u;
 
     // Tiny L1D-resident accumulators on stack (4 KB f16 + 8 KB f32 = 12 KB << 128 KB L1D!)
     __attribute__((aligned(128))) __fp16 tmp_f16[32 * 64];
@@ -368,72 +371,8 @@ static void *amx_f16_kchunk_thread(void *arg) {
             const __fp16 *a_tile = job->A_pack + (size_t)mt * K * 32u;
             const uint32_t m0 = mt * 32u;
 
-            for (uint32_t kc = 0; kc < K; kc += K_CHUNK) {
-                uint32_t k_end = kc + K_CHUNK;
-                if (k_end > K) k_end = K;
-
-                const __fp16 *ap0 = a_tile  + (size_t)kc * 32u;
-                const __fp16 *bp0 = b_panel + (size_t)kc * 64u;
-
-                // Prime first 4 steps of chunk with skip_z = 1
-                AMX_LDY(amx_ldst_op(0, ap0,        1));
-                AMX_LDY(amx_ldst_op(2, ap0 + 64u,  1));
-                AMX_LDX(amx_ldst_op(0, bp0,        1));
-                AMX_LDX(amx_ldst_op(2, bp0 + 64u,  1));
-                AMX_LDX(amx_ldst_op(4, bp0 + 128u, 1));
-                AMX_LDX(amx_ldst_op(6, bp0 + 192u, 1));
-
-                AMX_FMA16(amx_fma16_op(0, 0, 0, 1, 0));
-                AMX_FMA16(amx_fma16_op(1, 0, 1, 1, 0));
-                AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
-                AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
-                AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
-                AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
-                AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
-                AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
-
-                for (uint32_t k = kc + 4u; k < k_end; k += 4u) {
-                    const __fp16 *ap = a_tile  + (size_t)k * 32u;
-                    const __fp16 *bp = b_panel + (size_t)k * 64u;
-
-                    AMX_LDY(amx_ldst_op(0, ap,        1));
-                    AMX_LDX(amx_ldst_op(0, bp,        1));
-                    AMX_LDX(amx_ldst_op(2, bp + 64u,  1));
-                    AMX_LDY(amx_ldst_op(2, ap + 64u,  1));
-                    AMX_FMA16(amx_fma16_op(0, 0, 0, 0, 0));
-                    AMX_FMA16(amx_fma16_op(1, 0, 1, 0, 0));
-                    AMX_LDX(amx_ldst_op(4, bp + 128u, 1));
-                    AMX_FMA16(amx_fma16_op(2, 1, 0, 0, 0));
-                    AMX_FMA16(amx_fma16_op(3, 1, 1, 0, 0));
-                    AMX_LDX(amx_ldst_op(6, bp + 192u, 1));
-                    AMX_FMA16(amx_fma16_op(4, 2, 0, 0, 0));
-                    AMX_FMA16(amx_fma16_op(5, 2, 1, 0, 0));
-                    AMX_FMA16(amx_fma16_op(6, 3, 0, 0, 0));
-                    AMX_FMA16(amx_fma16_op(7, 3, 1, 0, 0));
-                }
-
-                // Store 32x64 fp16 partial sum into L1D stack buffer
-                for (uint32_t j = 0; j < 32u; ++j) {
-                    AMX_STZ(amx_ldst_op(2u * j, tmp_f16 + j * 64u, 1));
-                }
-
-                // Vectorized NEON accumulate into FP32 (512 float4 ops)
-                if (kc == 0u) {
-                    for (uint32_t idx = 0; idx < 32u * 64u; idx += 8u) {
-                        float16x8_t h = vld1q_f16(&tmp_f16[idx]);
-                        vst1q_f32(&acc_f32[idx],      vcvt_f32_f16(vget_low_f16(h)));
-                        vst1q_f32(&acc_f32[idx + 4u], vcvt_f32_f16(vget_high_f16(h)));
-                    }
-                } else {
-                    for (uint32_t idx = 0; idx < 32u * 64u; idx += 8u) {
-                        float16x8_t h = vld1q_f16(&tmp_f16[idx]);
-                        float32x4_t a0 = vaddq_f32(vld1q_f32(&acc_f32[idx]),      vcvt_f32_f16(vget_low_f16(h)));
-                        float32x4_t a1 = vaddq_f32(vld1q_f32(&acc_f32[idx + 4u]), vcvt_f32_f16(vget_high_f16(h)));
-                        vst1q_f32(&acc_f32[idx],      a0);
-                        vst1q_f32(&acc_f32[idx + 4u], a1);
-                    }
-                }
-            }
+            // Execute pure hand-scheduled double-buffered AArch64 + AMX + NEON .S micro-kernel!
+            h3_amx_f16_kchunk_tile_asm(a_tile, b_panel, acc_f32, K, tmp_f16);
 
             // Convert final FP32 tile back to FP16 and write (or accumulate) into row-major C
             const uint32_t ldC = job->ldC;
@@ -462,6 +401,91 @@ static void *amx_f16_kchunk_thread(void *arg) {
 
     AMX_CLR();
     return NULL;
+}
+
+typedef struct {
+    const int8_t *A_i8;
+    const float  *a_scale;
+    const int8_t *B_i8;
+    const float  *b_scale;
+    __fp16       *C;
+    uint32_t      M, N, K, ldC, k_chunk;
+    uint32_t      mt_begin, mt_end;
+    int           accumulate;
+} AmxI8Job;
+
+static void *amx_i8_matint_thread(void *arg) {
+    AmxI8Job *job = (AmxI8Job *)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    const uint32_t N = job->N, K = job->K, ldC = job->ldC, kc = job->k_chunk;
+    const uint32_t ntiles = N / 64u;
+    const int accum = job->accumulate;
+
+    __attribute__((aligned(128))) int16_t tmp_i16[64 * 32];
+    __attribute__((aligned(128))) float   acc_f32[32 * 64];
+
+    AMX_SET();
+    for (uint32_t nt = 0; nt < ntiles; ++nt) {
+        const uint32_t n0 = nt * 64u;
+        const int8_t *b_panel = job->B_i8 + (size_t)nt * K * 64u;
+        const float  *bs      = job->b_scale ? (job->b_scale + n0) : NULL;
+
+        for (uint32_t mt = job->mt_begin; mt < job->mt_end; ++mt) {
+            const uint32_t m0 = mt * 32u;
+            const int8_t *a_tile = job->A_i8 + (size_t)mt * K * 32u;
+            const float  *as     = job->a_scale ? (job->a_scale + m0) : NULL;
+
+            h3_amx_matint_i8_kchunk_tile_asm(a_tile, b_panel, acc_f32, K, kc, tmp_i16);
+
+            __fp16 *c_tile = job->C + (size_t)m0 * ldC + n0;
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const float *src = acc_f32 + j * 64u;
+                __fp16      *dst = c_tile + (size_t)j * ldC;
+                float sa = as ? as[j] : 1.0f;
+                float32x4_t vsa = vdupq_n_f32(sa);
+                for (uint32_t c = 0; c < 64u; c += 8u) {
+                    float32x4_t v0 = vmulq_f32(vld1q_f32(src + c),      vsa);
+                    float32x4_t v1 = vmulq_f32(vld1q_f32(src + c + 4u), vsa);
+                    if (bs) {
+                        v0 = vmulq_f32(v0, vld1q_f32(bs + c));
+                        v1 = vmulq_f32(v1, vld1q_f32(bs + c + 4u));
+                    }
+                    if (accum) {
+                        float16x8_t cur = vld1q_f16(dst + c);
+                        v0 = vaddq_f32(v0, vcvt_f32_f16(vget_low_f16(cur)));
+                        v1 = vaddq_f32(v1, vcvt_f32_f16(vget_high_f16(cur)));
+                    }
+                    vst1q_f16(dst + c, vcombine_f16(vcvt_f16_f32(v0), vcvt_f16_f32(v1)));
+                }
+            }
+        }
+    }
+    AMX_CLR();
+    return NULL;
+}
+
+void h3_amx_gemm_i8_matint(const int8_t *A_i8, const float *a_scale,
+                           const int8_t *B_i8, const float *b_scale,
+                           __fp16 *C, uint32_t M, uint32_t N, uint32_t K,
+                           uint32_t ldC, uint32_t k_chunk, int accumulate, int num_threads)
+{
+    if (num_threads < 1) num_threads = 1;
+    if (num_threads > 8) num_threads = 8;
+    const uint32_t mtiles = M / 32u;
+    if ((uint32_t)num_threads > mtiles) num_threads = (int)mtiles;
+    if (ldC == 0u) ldC = N;
+    if (k_chunk < 8u) k_chunk = 128u;
+    k_chunk &= ~7u;
+
+    AmxI8Job jobs[8];
+    uint32_t base = 0;
+    for (int t = 0; t < num_threads; ++t) {
+        uint32_t count = mtiles / (uint32_t)num_threads + ((uint32_t)t < (mtiles % (uint32_t)num_threads) ? 1u : 0u);
+        jobs[t] = (AmxI8Job){ A_i8, a_scale, B_i8, b_scale, C, M, N, K, ldC, k_chunk, base, base + count, accumulate };
+        base += count;
+    }
+    amx_pool_run(amx_i8_matint_thread, jobs, sizeof(AmxI8Job), num_threads);
 }
 
 void h3_amx_gemm_f16_kchunk(const __fp16 *A_pack, const __fp16 *B_pack, __fp16 *C,

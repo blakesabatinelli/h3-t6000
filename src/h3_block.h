@@ -80,6 +80,7 @@ typedef struct {
                  enableHoloBit:(BOOL)enableHoloBit;
 
 - (void)setHoloSgnBits:(const uint32_t *)sgnBits;
+- (void)prepareMultigridAneForSeq:(uint32_t)mgSeqLen; // Optional lockstep ANE slots for V-Cycle compressed S!
 
 @property (nonatomic, readonly) BOOL aneActive;
 @property (nonatomic, readonly) BOOL holoActive;

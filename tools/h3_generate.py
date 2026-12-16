@@ -135,6 +135,7 @@ def main():
     ap.add_argument("--dit", type=str, default=None, help="Explicit path to .h3m1 file (W4 or W8)")
     ap.add_argument("--holobit", type=str, default=None, help="Explicit path to .h3bt HOLO-BIT / Balanced-Ternary side-car (auto-detects <dit>.h3bt)")
     ap.add_argument("--no-holobit", action="store_true", help="Disable HOLO-BIT even if <dit>.h3bt exists alongside <dit>.h3m1")
+    ap.add_argument("--merge-pct", type=int, default=0, help="Differential 3D-Morton V-Cycle Multigrid token compression pct (0=off, 1..75)")
     ap.add_argument("--ode-beta", type=float, default=0.0, help="Frontier 1: IF-AB2-u curvature weight (0=Euler, 0.35..1.0=AB2)")
     ap.add_argument("--knot-gamma", type=float, default=1.0, help="Frontier 1: Variational knot exponent (1.0=uniform, 1.4=variational)")
     ap.add_argument("--prompt-gain", type=float, default=0.25, help="Annealed prompt-key logit boost on video queries in Steps 1-3 (0=off, default 0.25)")
@@ -181,6 +182,7 @@ def main():
     bin_enc     = os.path.join(root, "build", "h3_qwen3_enc")
     bin_dit     = os.path.join(root, "build", "h3_t6000")
     bin_vae     = os.path.join(root, "build", "h3_vae_dec")
+    bin_up      = os.path.join(root, "build", "h3_upscale")
 
     for p in (dit_path, enc_path, tok_dir, vae_dir, avae_dir, mlib, bin_enc, bin_dit):
         if not os.path.exists(p):
@@ -299,6 +301,8 @@ def main():
             dit_cmd += ["--holobit", args.holobit]
         if args.no_holobit:
             dit_cmd.append("--no-holobit")
+        if args.merge_pct > 0:
+            dit_cmd += ["--merge-pct", str(args.merge_pct)]
         if args.dense_attn:
             dit_cmd.append("--dense-attn")
         subprocess.run(dit_cmd, check=True)
@@ -448,12 +452,34 @@ def main():
             print(f"[Stage 3A] Decoded {F_out} frames ({W_out}x{H_out}) in {time.perf_counter() - t_vae:.1f}s", flush=True)
 
             if args.upscale != "none":
-                rgb = np.fromfile(raw_vid, dtype=np.uint8).reshape(F_out, H_out, W_out, 3)
-                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-                from h3_upscale import upscale_video_broadcast
-                rgb = upscale_video_broadcast(rgb, args.upscale, span_path, temporal_stab=args.vsr_temporal)
-                F_out, H_out, W_out, _ = rgb.shape
-                rgb.tofile(raw_vid)
+                if os.path.exists(bin_up) and os.path.exists(span_path):
+                    up_raw = os.path.join(tmp, "video_up_rgb24.raw")
+                    subprocess.run([
+                        bin_up, span_path, mlib,
+                        "--in-rgb", raw_vid, "--out-rgb", up_raw,
+                        "--width", str(W_out), "--height", str(H_out), "--frames", str(F_out),
+                        "--mode", args.upscale, "--temporal", str(args.vsr_temporal),
+                    ], check=True)
+                    os.replace(up_raw, raw_vid)
+                    if args.upscale == "2x":
+                        H_out, W_out = H_out * 2, W_out * 2
+                    elif args.upscale == "1080p":
+                        if H_out > W_out:
+                            H_out, W_out = int(round(1080 * H_out / W_out / 2.0)) * 2, 1080
+                        else:
+                            H_out, W_out = 1080, int(round(1080 * W_out / H_out / 2.0)) * 2
+                    elif args.upscale == "4k":
+                        if H_out > W_out:
+                            H_out, W_out = int(round(2160 * H_out / W_out / 2.0)) * 2, 2160
+                        else:
+                            H_out, W_out = 2160, int(round(2160 * W_out / H_out / 2.0)) * 2
+                else:
+                    rgb = np.fromfile(raw_vid, dtype=np.uint8).reshape(F_out, H_out, W_out, 3)
+                    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                    from h3_upscale import upscale_video_broadcast
+                    rgb = upscale_video_broadcast(rgb, args.upscale, span_path, temporal_stab=args.vsr_temporal)
+                    F_out, H_out, W_out, _ = rgb.shape
+                    rgb.tofile(raw_vid)
         else:
             import torch
             from diffusers import AutoencoderKLMiniMaxH3
