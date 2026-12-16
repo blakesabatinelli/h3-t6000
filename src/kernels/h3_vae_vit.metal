@@ -72,6 +72,82 @@ kernel void vae_rmsnorm_dual_layout(
     }
 }
 
+// Kernel V1B: Same as V1, but emits per-row INT8 [-63..+63] for pure .S signed AMX_MATINT (5.3 TOPS, 0.5x RAM!)
+kernel void vae_rmsnorm_dual_layout_i8(
+    device float       *H         [[buffer(0)]],
+    device const half  *sub_out   [[buffer(1)]],
+    device const half  *sub_bias  [[buffer(2)]],
+    device const float *scale_w   [[buffer(3)]],
+    device const float *norm_w    [[buffer(4)]],
+    device half        *y_row     [[buffer(5)]],
+    device int8_t      *y_amx_i8  [[buffer(6)]],
+    device float       *a_scale   [[buffer(7)]], // [m_amx]
+    constant VaeNormParams &p     [[buffer(8)]],
+    uint tgid                     [[threadgroup_position_in_grid]],
+    uint sgid                     [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]])
+{
+    const uint row = tgid;
+    if (row >= p.num_rows) return;
+    const uint D = p.dim;
+
+    device float      *h_row = H + row * D;
+    const device half *s_row = sub_out + row * D;
+
+    float x_cache[16];
+    float local_sq = 0.0f;
+    uint ci = 0u;
+    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+        uint c = (blk << 5u) + lane;
+        float x = h_row[c];
+        if (p.do_res_add) {
+            x += scale_w[c] * (float(s_row[c]) + float(sub_bias[c]));
+            h_row[c] = x;
+        }
+        x_cache[ci++] = x;
+        local_sq += x * x;
+    }
+    float sg_sq = simd_sum(local_sq);
+    threadgroup float tg_red[4];
+    if (lane == 0u) tg_red[sgid] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = rsqrt((tg_red[0] + tg_red[1] + tg_red[2] + tg_red[3]) / float(D) + p.eps);
+
+    if (row < p.m_row_end) {
+        device half *row_dst = y_row + row * D;
+        ci = 0u;
+        for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+            uint c = (blk << 5u) + lane;
+            row_dst[c] = half(x_cache[ci++] * inv_rms * norm_w[c]);
+        }
+    } else {
+        float lam = 0.0f;
+        ci = 0u;
+        for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+            uint c = (blk << 5u) + lane;
+            float yv = x_cache[ci] * inv_rms * norm_w[c];
+            x_cache[ci++] = yv;
+            lam = max(lam, abs(yv));
+        }
+        float sg_am = simd_max(lam);
+        if (lane == 0u) tg_red[sgid] = sg_am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float amax = max(max(tg_red[0], tg_red[1]), max(tg_red[2], tg_red[3]));
+        const uint amx_row = row - p.m_row_end;
+        float sc = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+        float inv_sc = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+        if (sgid == 0u && lane == 0u) a_scale[amx_row] = sc;
+
+        const uint amx_base = (amx_row >> 5u) * D * 32u + (amx_row & 31u);
+        ci = 0u;
+        for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+            uint c = (blk << 5u) + lane;
+            int q = clamp(int(rint(x_cache[ci++] * inv_sc)), -127, 127);
+            y_amx_i8[amx_base + c * 32u] = int8_t(q);
+        }
+    }
+}
+
 struct VaePackWParams {
     uint K;
     uint N;
@@ -83,6 +159,108 @@ struct VaePackWParams {
     uint ane_seq;     // ANE seq
     uint write_ane;   // 1 = emit ANE IOSurface weight layout too
 };
+
+// Kernel V2A: Fast per-column amax scale for PyTorch W[N, ld_in] (0.04 ms!)
+//   Dispatch: grid = (N / 4, 1, 1), threadgroup = (128, 1, 1) (1 SG per output column!)
+kernel void vae_weight_col_scales(
+    device const half       *W_in     [[buffer(0)]],
+    device float            *b_scale  [[buffer(1)]], // [N] = amax / 127.0
+    constant VaePackWParams &p        [[buffer(2)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint sgid                         [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    const uint col_n = tgid * 4u + sgid;
+    if (col_n >= p.N) return;
+    const device half *row = W_in + (size_t)col_n * p.ld_in + p.k_off;
+    float am = 0.0f;
+    for (uint k = lane; k < p.K; k += 32u) {
+        am = max(am, abs(float(row[k])));
+    }
+    am = simd_max(am);
+    if (lane == 0u) b_scale[col_n] = (am > 1e-8f) ? (am * (1.0f / 127.0f)) : 1.0f;
+}
+
+// Kernel V2B: Same as V2, but emits INT8 [-127..+127] B_amx_i8 (4 MB instead of 8 MB!)
+kernel void vae_pack_weight_tri_i8(
+    device const half       *W_in     [[buffer(0)]],
+    device const float      *b_scale  [[buffer(1)]],
+    device half             *B_gpu    [[buffer(2)]],
+    device int8_t           *B_amx_i8 [[buffer(3)]],
+    device half             *ane_ioIn [[buffer(4)]],
+    constant VaePackWParams &p        [[buffer(5)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint2 ltid                        [[thread_position_in_threadgroup]])
+{
+    const uint n0 = tgid.x * 32u;
+    const uint k0 = tgid.y * 32u;
+    if (n0 >= p.N || k0 >= p.K) return;
+
+    threadgroup half tile[32][33];
+    for (uint rn = ltid.y; rn < 32u; rn += 8u) {
+        tile[rn][ltid.x] = W_in[(n0 + rn) * p.ld_in + (p.k_off + k0 + ltid.x)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col_n    = n0 + ltid.x;
+    const float sc      = b_scale[col_n];
+    const float inv_sc  = (sc > 1e-12f) ? (1.0f / sc) : 0.0f;
+    const uint amx_nt   = col_n >> 6u;
+    const uint amx_col  = col_n & 63u;
+    const uint amx_base = amx_nt * p.K * 64u + amx_col;
+
+    const uint chunk_sp = p.ane_seq + p.ane_oc;
+    const uint total_sp = p.ane_kc * chunk_sp;
+    const uint ane_c    = (p.write_ane != 0u) ? (k0 / p.ane_ic) : 0u;
+    const uint ane_ch0  = (p.write_ane != 0u) ? (k0 - ane_c * p.ane_ic) : 0u;
+    const uint ane_base = ane_c * chunk_sp + p.ane_seq + col_n;
+
+    for (uint rk = ltid.y; rk < 32u; rk += 8u) {
+        half v = tile[ltid.x][rk];
+        const uint row_k = k0 + rk;
+        B_gpu[row_k * p.N + col_n] = v;
+        B_amx_i8[amx_base + row_k * 64u] = int8_t(clamp(int(rint(float(v) * inv_sc)), -127, 127));
+        if (p.write_ane != 0u) {
+            ane_ioIn[(ane_ch0 + rk) * total_sp + ane_base] = v;
+        }
+    }
+}
+
+// Kernel V2C: Pack row-major FP16 rows [m_amx, D] -> AMX-packed INT8 [-127..+127] + per-row a_scale!
+//   Dispatch: grid = (m_amx, 1, 1), threadgroup = (128, 1, 1)
+kernel void vae_pack_rows_amx_i8(
+    device const half *X_row    [[buffer(0)]],
+    device int8_t     *X_amx_i8 [[buffer(1)]],
+    device float      *a_scale  [[buffer(2)]],
+    constant uint2    &dims     [[buffer(3)]], // (m_amx, D)
+    uint tgid                   [[threadgroup_position_in_grid]],
+    uint sgid                   [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    const uint r = tgid;
+    if (r >= dims.x) return;
+    const uint D = dims.y;
+    const device half *xr = X_row + (size_t)r * D;
+
+    float lam = 0.0f;
+    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+        lam = max(lam, abs(float(xr[(blk << 5u) + lane])));
+    }
+    float sg_am = simd_max(lam);
+    threadgroup float tg_am[4];
+    if (lane == 0u) tg_am[sgid] = sg_am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float amax = max(max(tg_am[0], tg_am[1]), max(tg_am[2], tg_am[3]));
+    float sc = (amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+    float inv_sc = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+    if (sgid == 0u && lane == 0u) a_scale[r] = sc;
+
+    const uint amx_base = (r >> 5u) * D * 32u + (r & 31u);
+    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+        uint c = (blk << 5u) + lane;
+        X_amx_i8[amx_base + c * 32u] = int8_t(clamp(int(rint(float(xr[c]) * inv_sc)), -127, 127));
+    }
+}
 
 // Kernel V2: Fast 32x32 Bank-Free Transpose + Tri-Layout FP16 Weight Packer
 //   Reads PyTorch W_out_in[N, ld_in] (row n = out feature, col k = in feature) ->
@@ -655,6 +833,77 @@ kernel void vae_swiglu_bfp_dual(
             row_dst[c] = h;
         } else {
             out_amx[amx_base + c * 32u] = h;
+        }
+    }
+}
+
+// Kernel V5B: SwiGLU BFP Dual Layout emitting INT8 [-63..+63] for AMX_MATINT!
+kernel void vae_swiglu_bfp_dual_i8(
+    device const half        *up_buf    [[buffer(0)]],
+    device const half        *gate_buf  [[buffer(1)]],
+    device const half        *b_up      [[buffer(2)]],
+    device const half        *b_gate    [[buffer(3)]],
+    device half              *out_row   [[buffer(4)]],
+    device int8_t            *out_amx_i8[[buffer(5)]],
+    device float             *a_scale   [[buffer(6)]],
+    device int8_t            *row_exp   [[buffer(7)]],
+    constant VaeSwiGluParams &p         [[buffer(8)]],
+    uint tgid                           [[threadgroup_position_in_grid]],
+    uint sgid                           [[simdgroup_index_in_threadgroup]],
+    uint lane                           [[thread_index_in_simdgroup]])
+{
+    const uint row = tgid;
+    if (row >= p.num_rows) return;
+    const uint D = p.slab_dim;
+
+    const device half *ur = up_buf   + row * D;
+    const device half *gr = gate_buf + row * D;
+
+    float s_cache[16];
+    float local_amax = 0.0f;
+    uint idx_c = 0u;
+    for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+        uint c = (blk << 5u) + lane;
+        float u = float(ur[c]) + float(b_up[c]);
+        float g = float(gr[c]) + float(b_gate[c]);
+        float sig = (g < -40.0f) ? 0.0f : ((g > 40.0f) ? 1.0f : (1.0f / (1.0f + exp(-g))));
+        float s = u * (g * sig);
+        if (!isfinite(s)) s = 0.0f;
+        s_cache[idx_c++] = s;
+        local_amax = max(local_amax, abs(s));
+    }
+    float sg_am = simd_max(local_amax);
+    threadgroup float tg_am[4];
+    if (lane == 0u) tg_am[sgid] = sg_am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float amax = max(max(tg_am[0], tg_am[1]), max(tg_am[2], tg_am[3]));
+
+    int e = (amax > 1e-6f) ? int(floor(log2(amax * 0.5f))) : -12;
+    e = clamp(e, -12, 24);
+    if (sgid == 0u && lane == 0u) row_exp[row] = int8_t(e);
+    const float inv_pow2 = ldexp(1.0f, -e);
+
+    if (row < p.m_row_end) {
+        device half *row_dst = out_row + row * D;
+        idx_c = 0u;
+        for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+            uint c = (blk << 5u) + lane;
+            float s = s_cache[idx_c++] * inv_pow2;
+            row_dst[c] = half(isfinite(s) ? clamp(s, -65000.0f, 65000.0f) : 0.0f);
+        }
+    } else {
+        const uint amx_row = row - p.m_row_end;
+        float scaled_am = amax * inv_pow2;
+        float sc = (scaled_am > 1e-8f) ? (scaled_am * (1.0f / 127.0f)) : 1.0f;
+        float inv_q = (scaled_am > 1e-8f) ? (127.0f / scaled_am) : 0.0f;
+        if (sgid == 0u && lane == 0u) a_scale[amx_row] = sc;
+
+        const uint amx_base = (amx_row >> 5u) * D * 32u + (amx_row & 31u);
+        idx_c = 0u;
+        for (uint blk = sgid; blk < (D >> 5u); blk += 4u) {
+            uint c = (blk << 5u) + lane;
+            float s = s_cache[idx_c++] * inv_pow2;
+            out_amx_i8[amx_base + c * 32u] = int8_t(clamp(int(rint(s * inv_q)), -127, 127));
         }
     }
 }

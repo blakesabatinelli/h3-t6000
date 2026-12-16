@@ -440,6 +440,8 @@ typedef struct {
     id<MTLComputePipelineState> _psoHoloBt1;
     id<MTLComputePipelineState> _psoHoloHbpg4;
     id<MTLComputePipelineState> _psoHoloBt4;
+    id<MTLComputePipelineState> _psoQuantAAmxI8;
+    id<MTLComputePipelineState> _psoQuantBAmxI8;
     id<MTLComputePipelineState> _psoDualNorm;
     id<MTLComputePipelineState> _psoQkRopeHM;
     id<MTLComputePipelineState> _psoCubePool;
@@ -505,6 +507,11 @@ typedef struct {
     id<MTLBuffer> _bufHoloTr;       // [192, 1792] fp16
     id<MTLBuffer> _bufHoloAbits;    // [2, maxSeqLen, 168] uint32
     id<MTLBuffer> _bufHoloAsc;      // [maxSeqLen, 21]     fp16
+    // Pure .S signed AMX_MATINT INT8 scratch for RPBH-32 Hadamard-rotated K=5376 slabs (5.28 TOPS, 0.5x RAM!)
+    id<MTLBuffer> _bufAmxAI8;       // [maxSeqLen, 5376] int8
+    id<MTLBuffer> _bufAmxAScale;    // [maxSeqLen] fp32
+    id<MTLBuffer> _bufSlabAmxI8[2]; // [1792/64, 5376, 64] int8 (9.6 MB each!)
+    id<MTLBuffer> _bufSlabBScale[2];// [1792] fp32
     float        *_holoCpuS;        // [maxSeqLen * 192] fp32
     float        *_holoCpuV;        // [5376 * 192]      fp32
     float        *_holoCpuG;        // [192 * 192]       fp32
@@ -547,6 +554,7 @@ typedef struct {
 @synthesize aneActive = _aneActive;
 @synthesize holoActive = _holoActive;
 @synthesize enableAneAttn = _enableAneAttn;
+@synthesize useAmxInt8 = _useAmxInt8;
 @synthesize modSlots  = _modSlots;
 @synthesize debugCheckStages = _debugCheckStages;
 @synthesize promptKeyStart  = _promptKeyStart;
@@ -592,6 +600,8 @@ typedef struct {
     _psoHoloBt1         = load_pso(device, library, "holobit_bt1_128x64");
     _psoHoloHbpg4       = load_pso(device, library, "holobit_hbpg4_64x64");
     _psoHoloBt4         = load_pso(device, library, "holobit_bt4_64x64");
+    _psoQuantAAmxI8     = load_pso(device, library, "h3_quant_a_amx_i8");
+    _psoQuantBAmxI8     = load_pso(device, library, "h3_quant_b_amx_i8");
     _psoDualNorm        = load_pso(device, library, "h3_fused_norm_adaln_dual_layout");
     _psoQkRopeHM    = load_pso(device, library, "h3_qk_norm_rope_headmajor");
     _psoCubePool    = load_pso(device, library, "h3_cube_pool_nope32_and_kv");
@@ -670,6 +680,12 @@ typedef struct {
         _bufHoloTr       = allocShared((size_t)maxR * H3BT_SLAB_N * 2u);
         _bufHoloAbits    = allocShared((size_t)2u * maxSeqLen * H3BT_KW * sizeof(uint32_t));
         _bufHoloAsc      = allocShared((size_t)maxSeqLen * H3BT_NG * 2u);
+        _bufAmxAI8       = allocShared((size_t)maxSeqLen * H3BT_K);
+        _bufAmxAScale    = allocShared((size_t)maxSeqLen * sizeof(float));
+        for (int s = 0; s < 2; ++s) {
+            _bufSlabAmxI8[s]  = allocShared((size_t)H3BT_SLAB_N * H3BT_K);
+            _bufSlabBScale[s] = allocShared((size_t)H3BT_SLAB_N * sizeof(float));
+        }
         _holoCpuS        = (float *)h3_alloc_aligned(64, (size_t)maxSeqLen * maxR * sizeof(float));
         _holoCpuV        = (float *)h3_alloc_aligned(64, (size_t)H3BT_K * maxR * sizeof(float));
         _holoCpuG        = (float *)h3_alloc_aligned(64, (size_t)maxR * maxR * sizeof(float));
@@ -723,8 +739,8 @@ typedef struct {
 
         uint32_t trySeq5 = trySeq;
         if (enableHoloBit) {
-            if (maxSeqLen >= 8800u)       trySeq5 = 3456u;
-            else if (maxSeqLen >= 6400u)  trySeq5 = 2560u;
+            if (maxSeqLen >= 8800u)       trySeq5 = 3072u; // Exact 3-way lockstep with HOLO-BIT GPU + .S AMX_MATINT!
+            else if (maxSeqLen >= 6400u)  trySeq5 = 2304u;
             else if (maxSeqLen >= 4800u)  trySeq5 = 1792u;
             else                          trySeq5 = 1280u;
         }
@@ -978,6 +994,15 @@ typedef struct {
         }
     }
     [enc dispatchThreadgroups:MTLSizeMake(nSlab / 32u, numKt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (skipGpu && _holoActive && _useAmxInt8 && kSub == H3BT_K && nSlab == H3BT_SLAB_N) {
+        uint32_t qDims[2] = { nSlab, kSub };
+        [enc setComputePipelineState:_psoQuantBAmxI8];
+        [enc setBuffer:_bufSlabAmx[slot]    offset:0 atIndex:0];
+        [enc setBuffer:_bufSlabAmxI8[slot]  offset:0 atIndex:1];
+        [enc setBuffer:_bufSlabBScale[slot] offset:0 atIndex:2];
+        [enc setBytes:qDims length:sizeof(qDims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(nSlab / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
 }
 
 // Helper: encode SBDR Stage 1 (row-mean center + 4x strided random sketch S = X_sub @ Omega) inside Norm CB!
@@ -1290,14 +1315,34 @@ typedef struct {
             ane_runner_launch(ane->kern, slot);
         }
 
-        // 3. Simultaneously fire Dual-AMX K-Chunked FP16->FP32 via persistent 8-worker pool!
+        // 3. Simultaneously fire Dual-AMX:
+        //    - Video AMX tiles -> .S signed AMX_MATINT INT8 (sh=3, kc=512 -> 5.28 TOPS @ 0.5x RAM!)
+        //    - Trailing Audio+Text+Keyframe AMX tiles (last 640 rows) -> .S exact FP16 AMX_FMA16
+        //      so massive Qwen3 text/audio outliers stay 100% exact FP16 (audio cos=0.997+)!
         if (mAmx > 0u) {
             double ta0 = h3_now_sec();
             __fp16 *cBasePtr = (__fp16 *)cur->outC.contents;
-            h3_amx_gemm_f16_kchunk(xAmxPtr,
-                                   (const __fp16 *)_bufSlabAmx[slot].contents,
-                                   cBasePtr + (size_t)(mGpu + mAne) * cur->ldC + cur->colOut,
-                                   mAmx, nSlab, kSub, cur->ldC, (int)cur->accumulate, 8);
+            __fp16 *cAmxBase = cBasePtr + (size_t)(mGpu + mAne) * cur->ldC + cur->colOut;
+            if (slabHolo && _useAmxInt8 && mAmx >= 896u) {
+                const uint32_t tailExact = 640u; // covers 414 audio + 103 text + padding (20 tiles of 32)
+                const uint32_t mI8 = ((mAmx - tailExact) / 32u) * 32u;
+                const uint32_t mFp = mAmx - mI8;
+                h3_amx_gemm_i8_matint((const int8_t *)_bufAmxAI8.contents,
+                                      (const float  *)_bufAmxAScale.contents,
+                                      (const int8_t *)_bufSlabAmxI8[slot].contents,
+                                      (const float  *)_bufSlabBScale[slot].contents,
+                                      cAmxBase,
+                                      mI8, nSlab, kSub, cur->ldC, 512u, 3u, (int)cur->accumulate, 8);
+                h3_amx_gemm_f16_kchunk(xAmxPtr + (size_t)(mI8 / 32u) * kSub * 32u,
+                                       (const __fp16 *)_bufSlabAmx[slot].contents,
+                                       cAmxBase + (size_t)mI8 * cur->ldC,
+                                       mFp, nSlab, kSub, cur->ldC, (int)cur->accumulate, 8);
+            } else {
+                h3_amx_gemm_f16_kchunk(xAmxPtr,
+                                       (const __fp16 *)_bufSlabAmx[slot].contents,
+                                       cAmxBase,
+                                       mAmx, nSlab, kSub, cur->ldC, (int)cur->accumulate, 8);
+            }
             double amx_dt = (h3_now_sec() - ta0) * 1e3;
             if (prof)     prof->ms_lin_amx += amx_dt;
             if (outAmxMs) *outAmxMs        += amx_dt;
@@ -1484,6 +1529,15 @@ typedef struct {
         [self encodePackAneXDual:enc ane:ane5376 xRow:_bufNormRow mGpu:mGpu5376 kSub:H3_HIDDEN_SIZE];
         [self encodeDequantSlab:enc slab:&qkvSlabs[0] kSub:H3_HIDDEN_SIZE nSlab:1792u slot:0 ane:ane5376 skipGpu:useHolo];
         if (useHolo) {
+            if (_useAmxInt8 && mAmx5376 > 0u) {
+                uint32_t qDims[2] = { mAmx5376, H3BT_K };
+                [enc setComputePipelineState:_psoQuantAAmxI8];
+                [enc setBuffer:_bufNormAmx   offset:0 atIndex:0];
+                [enc setBuffer:_bufAmxAI8    offset:0 atIndex:1];
+                [enc setBuffer:_bufAmxAScale offset:0 atIndex:2];
+                [enc setBytes:qDims length:sizeof(qDims) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(mAmx5376 / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
             [self encodeSbdrStage1:enc xRow:_bufNormRow mGpu:mGpu5376 rank:holoRank];
         }
 
@@ -1977,6 +2031,15 @@ typedef struct {
         [self encodePackAneXDual:enc ane:ane5376 xRow:_bufNormRow mGpu:mGpu5376 kSub:H3_HIDDEN_SIZE];
         [self encodeDequantSlab:enc slab:&firstGateSlab kSub:H3_HIDDEN_SIZE nSlab:1792u slot:0 ane:ane5376 skipGpu:useHolo];
         if (useHolo) {
+            if (_useAmxInt8 && mAmx5376 > 0u) {
+                uint32_t qDims[2] = { mAmx5376, H3BT_K };
+                [enc setComputePipelineState:_psoQuantAAmxI8];
+                [enc setBuffer:_bufNormAmx   offset:0 atIndex:0];
+                [enc setBuffer:_bufAmxAI8    offset:0 atIndex:1];
+                [enc setBuffer:_bufAmxAScale offset:0 atIndex:2];
+                [enc setBytes:qDims length:sizeof(qDims) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(mAmx5376 / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
             [self encodeSbdrStage1:enc xRow:_bufNormRow mGpu:mGpu5376 rank:holoRank];
         }
 

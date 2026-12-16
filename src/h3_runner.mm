@@ -286,6 +286,7 @@ static void print_usage(const char *prog) {
     printf("  --no-holobit             Disable HOLO-BIT even if <model>.h3bt exists alongside <model>.h3m1\n");
     printf("  --merge-pct <0..75>      Differential 3D-Morton V-Cycle Multigrid token compression pct [default: 0]\n");
     printf("  --merge-in <L>           V-Cycle restrict layer (default: 4)  --merge-out <L> prolong layer (default: 45)\n");
+    printf("  --amx-i8                 Enable .S signed AMX_MATINT INT8 (sh=3, kc=512) on video AMX rows (Audio/Text exact FP16)\n");
     printf("  --no-ane                 Disable Direct ANE (GPU+AMX fallback)\n");
 }
 
@@ -314,6 +315,7 @@ int main(int argc, const char **argv) {
         BOOL use_ane_attn = YES;
         const char *holobit_path = NULL;
         int no_holobit = 0;
+        BOOL amx_i8 = NO;
         uint32_t merge_pct = 0u;   // Differential 3D-Morton V-Cycle Multigrid compression (0=off, 1..75%)
         uint32_t merge_in  = 4u;   // Restrict after layer merge_in - 1 (layers 0..merge_in-1 full res!)
         uint32_t merge_out = 45u;  // Prolongate after layer merge_out (layers merge_out+1..49 full res!)
@@ -367,6 +369,7 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--merge-pct") == 0     && i + 1 < argc) merge_pct   = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--merge-in") == 0      && i + 1 < argc) merge_in    = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--merge-out") == 0     && i + 1 < argc) merge_out   = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--amx-i8") == 0)                        amx_i8      = YES;
             else if (strcmp(argv[i], "--no-ane") == 0)                        use_ane     = NO;
             else if (strcmp(argv[i], "--no-ane-attn") == 0)                   use_ane_attn = NO;
             else if (strcmp(argv[i], "--debug") == 0)                         debug_layers = 1;
@@ -664,6 +667,7 @@ int main(int argc, const char **argv) {
             [engine prepareMultigridAneForSeq:estMgSeq];
         }
         engine.enableAneAttn = use_ane_attn;
+        engine.useAmxInt8    = amx_i8;
         // AdaLN slots: 3 (base), 4 (adaptive hires OR keyframes), 5 (keyframe-anchored adaptive hires!)
         engine.modSlots = (adaptive_hires && fullL.num_keyframe_rows > 0u) ? 5u
                         : ((adaptive_hires || fullL.num_keyframe_rows > 0u) ? 4u : 3u);

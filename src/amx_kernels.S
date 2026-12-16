@@ -249,9 +249,10 @@ _h3_amx_f16_kchunk_tile_asm:
 //        const int8_t *b_panel,  // x1: [K, 64] int8 (64 B/step), 128B-aligned
 //        float        *acc_f32,  // x2: [32, 64] fp32 (8 KB), 128B-aligned
 //        uint32_t      K,        // w3: total K (multiple of 8, >= 8)
-//        uint32_t      k_chunk,  // w4: chunk K (multiple of 8, e.g. 64/128/256)
-//        int16_t      *tmp_i16)  // x5: [64, 32] int16 (4 KB L1D scratch), 128B-aligned
-//    Uses undocumented AMX_MATINT (op=20, bit 50) = 2,048 INT8 MACs/inst!
+//        uint32_t      k_chunk,  // w4: chunk K (multiple of 8, e.g. 256/512)
+//        int16_t      *tmp_i16,  // x5: [64, 32] int16 (4 KB L1D scratch), 128B-aligned
+//        uint32_t      rshift)   // w6: hardware product right-shift 0..7 (bits 58..60; sh=3 -> 0 overflow @ kc=512!)
+//    Uses undocumented AMX_MATINT (op=20, bit 63|50|27|26) = 2,048 signed INT8 MACs/inst!
 //    Caller holds AMX_SET() / AMX_CLR().
 // ============================================================================
 .globl _h3_amx_matint_i8_kchunk_tile_asm
@@ -264,47 +265,48 @@ _h3_amx_matint_i8_kchunk_tile_asm:
     stp     x27, x28, [sp, #64]
     stp     x29, x30, [sp, #80]
 
-    // Pre-build ALL 8 AMX_MATINT(signed i8 x i8 -> i16: bit63|bit50|bit27|bit26 = 0x8004_0000_0C00_0000):
-    //   Bank A (Y0..1 = 4x32B, X0..3 = 4x64B):
-    //     x19: x=  0, y=  0
-    //     x20: x= 64, y= 32
-    //     x21: x=128, y= 64
-    //     x22: x=192, y= 96
-    //   Bank B (Y2..3 = 4x32B, X4..7 = 4x64B):
-    //     x23: x=256, y=128
-    //     x24: x=320, y=160
-    //     x25: x=384, y=192
-    //     x26: x=448, y=224
+    // Pre-build ALL 8 AMX_MATINT(signed i8 x i8 -> i16: bit63|bit50|bit27|bit26 | (rshift<<58)):
+    and     x10, x6, #7
+    lsl     x10, x10, #58
+
     movz    x19, #0x0C00, lsl #16
     movk    x19, #0x8004, lsl #48
+    orr     x19, x19, x10
 
     movz    x20, #0x0020
     movk    x20, #0x0C01, lsl #16
     movk    x20, #0x8004, lsl #48
+    orr     x20, x20, x10
 
     movz    x21, #0x0040
     movk    x21, #0x0C02, lsl #16
     movk    x21, #0x8004, lsl #48
+    orr     x21, x21, x10
 
     movz    x22, #0x0060
     movk    x22, #0x0C03, lsl #16
     movk    x22, #0x8004, lsl #48
+    orr     x22, x22, x10
 
     movz    x23, #0x0080
     movk    x23, #0x0C04, lsl #16
     movk    x23, #0x8004, lsl #48
+    orr     x23, x23, x10
 
     movz    x24, #0x00A0
     movk    x24, #0x0C05, lsl #16
     movk    x24, #0x8004, lsl #48
+    orr     x24, x24, x10
 
     movz    x25, #0x00C0
     movk    x25, #0x0C06, lsl #16
     movk    x25, #0x8004, lsl #48
+    orr     x25, x25, x10
 
     movz    x26, #0x00E0
     movk    x26, #0x0C07, lsl #16
     movk    x26, #0x8004, lsl #48
+    orr     x26, x26, x10
 
     // x6 = reg 0 pair, x7 = reg 2 pair, x8 = reg 4 pair, x9 = reg 6 pair
     movz    x6,  #0x4000, lsl #48

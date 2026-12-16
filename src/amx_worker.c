@@ -344,7 +344,7 @@ extern void h3_amx_f16_kchunk_tile_asm(const __fp16 *a_tile, const __fp16 *b_pan
                                        float *acc_f32, uint32_t K, __fp16 *tmp_f16);
 extern void h3_amx_matint_i8_kchunk_tile_asm(const int8_t *a_tile, const int8_t *b_panel,
                                              float *acc_f32, uint32_t K, uint32_t k_chunk,
-                                             int16_t *tmp_i16);
+                                             int16_t *tmp_i16, uint32_t rshift);
 
 // ============================================================================
 // Worker 1B: Pure .S Assembly Double-Buffered K-Chunked FP16->FP32 AMX_FMA16 GEMM
@@ -409,7 +409,7 @@ typedef struct {
     const int8_t *B_i8;
     const float  *b_scale;
     __fp16       *C;
-    uint32_t      M, N, K, ldC, k_chunk;
+    uint32_t      M, N, K, ldC, k_chunk, rshift;
     uint32_t      mt_begin, mt_end;
     int           accumulate;
 } AmxI8Job;
@@ -418,9 +418,14 @@ static void *amx_i8_matint_thread(void *arg) {
     AmxI8Job *job = (AmxI8Job *)arg;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
-    const uint32_t N = job->N, K = job->K, ldC = job->ldC, kc = job->k_chunk;
+    const uint32_t N = job->N, K = job->K, ldC = job->ldC, kc = job->k_chunk, sh = job->rshift & 7u;
     const uint32_t ntiles = N / 64u;
     const int accum = job->accumulate;
+    // Exact unbiased compensation for M1 hardware floor shift (a*b)>>sh:
+    //   E[floor(p / 2^sh)] = p / 2^sh - (2^sh - 1) / 2^(sh+1) -> add bias_add, multiply by 2^sh!
+    const float sh_mult = (float)(1u << sh);
+    const float bias_add = (sh > 0u) ? ((float)((1u << sh) - 1u) / (float)(1u << (sh + 1u)) * (float)K) : 0.0f;
+    const float32x4_t vbias = vdupq_n_f32(bias_add);
 
     __attribute__((aligned(128))) int16_t tmp_i16[64 * 32];
     __attribute__((aligned(128))) float   acc_f32[32 * 64];
@@ -436,17 +441,17 @@ static void *amx_i8_matint_thread(void *arg) {
             const int8_t *a_tile = job->A_i8 + (size_t)mt * K * 32u;
             const float  *as     = job->a_scale ? (job->a_scale + m0) : NULL;
 
-            h3_amx_matint_i8_kchunk_tile_asm(a_tile, b_panel, acc_f32, K, kc, tmp_i16);
+            h3_amx_matint_i8_kchunk_tile_asm(a_tile, b_panel, acc_f32, K, kc, tmp_i16, sh);
 
             __fp16 *c_tile = job->C + (size_t)m0 * ldC + n0;
             for (uint32_t j = 0; j < 32u; ++j) {
                 const float *src = acc_f32 + j * 64u;
                 __fp16      *dst = c_tile + (size_t)j * ldC;
-                float sa = as ? as[j] : 1.0f;
+                float sa = (as ? as[j] : 1.0f) * sh_mult;
                 float32x4_t vsa = vdupq_n_f32(sa);
                 for (uint32_t c = 0; c < 64u; c += 8u) {
-                    float32x4_t v0 = vmulq_f32(vld1q_f32(src + c),      vsa);
-                    float32x4_t v1 = vmulq_f32(vld1q_f32(src + c + 4u), vsa);
+                    float32x4_t v0 = vmulq_f32(vaddq_f32(vld1q_f32(src + c),      vbias), vsa);
+                    float32x4_t v1 = vmulq_f32(vaddq_f32(vld1q_f32(src + c + 4u), vbias), vsa);
                     if (bs) {
                         v0 = vmulq_f32(v0, vld1q_f32(bs + c));
                         v1 = vmulq_f32(v1, vld1q_f32(bs + c + 4u));
@@ -468,21 +473,22 @@ static void *amx_i8_matint_thread(void *arg) {
 void h3_amx_gemm_i8_matint(const int8_t *A_i8, const float *a_scale,
                            const int8_t *B_i8, const float *b_scale,
                            __fp16 *C, uint32_t M, uint32_t N, uint32_t K,
-                           uint32_t ldC, uint32_t k_chunk, int accumulate, int num_threads)
+                           uint32_t ldC, uint32_t k_chunk, uint32_t rshift,
+                           int accumulate, int num_threads)
 {
     if (num_threads < 1) num_threads = 1;
     if (num_threads > 8) num_threads = 8;
     const uint32_t mtiles = M / 32u;
     if ((uint32_t)num_threads > mtiles) num_threads = (int)mtiles;
     if (ldC == 0u) ldC = N;
-    if (k_chunk < 8u) k_chunk = 128u;
+    if (k_chunk < 8u) k_chunk = 512u;
     k_chunk &= ~7u;
 
     AmxI8Job jobs[8];
     uint32_t base = 0;
     for (int t = 0; t < num_threads; ++t) {
         uint32_t count = mtiles / (uint32_t)num_threads + ((uint32_t)t < (mtiles % (uint32_t)num_threads) ? 1u : 0u);
-        jobs[t] = (AmxI8Job){ A_i8, a_scale, B_i8, b_scale, C, M, N, K, ldC, k_chunk, base, base + count, accumulate };
+        jobs[t] = (AmxI8Job){ A_i8, a_scale, B_i8, b_scale, C, M, N, K, ldC, k_chunk, rshift & 7u, base, base + count, accumulate };
         base += count;
     }
     amx_pool_run(amx_i8_matint_thread, jobs, sizeof(AmxI8Job), num_threads);

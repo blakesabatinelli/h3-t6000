@@ -85,6 +85,7 @@ typedef struct {
 @property (nonatomic, readonly) BOOL aneActive;
 @property (nonatomic, readonly) BOOL holoActive;
 @property (nonatomic) BOOL enableAneAttn; // Tri-Silicon Direct ANE Exact Dense FlashAttn-2 (GPU+AMX+ANE!)
+@property (nonatomic) BOOL useAmxInt8;    // Optional .S signed AMX_MATINT INT8 (sh=3, kc=512, Audio/Text-exact hybrid!)
 @property (nonatomic) uint32_t modSlots; // 3 (base), 4 (hires OR kf), 5 (kf-anchored adaptive hires!)
 @property (nonatomic) BOOL debugCheckStages; // When YES, checks each intermediate stage for non-finite values!
 @property (nonatomic) uint32_t promptKeyStart;   // Inclusive key index for annealed prompt-key logit gain

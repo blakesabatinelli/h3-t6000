@@ -22,10 +22,10 @@ Measured end-to-end (prompt → finished playable stereo MP4) on a **16 GB Apple
 | Render Mode | Total Time | Time per Second of Video | Notes |
 |---|---:|---:|---|
 | **Exact Quality (4-Step W4, 100% Dense + HOLO-BIT)** | **~6.0 min (`296 s` DiT + `60 s` VAE)** | **`69.9 s / sec`** | Bit-faithful dense attention on all 4 steps (`71.8 s` steady step; down from `10.0 min`) |
-| **Fast High-Quality (4-Step W4 + `SVG-EAR 25%` + HOLO-BIT)** | **~5.2 min (`251.5 s` DiT + `59 s` VAE)** | **`60.1 s / sec`** | Steps 1–2 exact dense (`69.4 s`), Steps 3–4 3-way sparse (**`53.7 s`**, **`175.2 tok/s`**) |
-| **V-Cycle Multigrid 45–65% (`Mode A --merge-pct 45..65` + HOLO-BIT)** | **~3.3–3.6 min (`139.5–159.5 s` DiT + `59 s` VAE)** | **`38.4–42.3 s / sec`** | All 50 layers on all 4 steps, differential residual highway (`31.2–36.5 s` Step 4, **`236–270 eff tok/s`**, audio `cos = 0.991`) |
-| **Turbo Stack (`Mode B --merge-pct 65` + HOLO-BIT)** | **~3.0 min (`123.1 s` DiT + `59 s` VAE)** | **`35.2 s / sec`** | `17.6 s` coarse Step 1 + Multigrid + HOLO-BIT (**`305.7 eff tok/s`**) |
-| **Visual Decoding Alone (124 frames)** | **59.0 s** | **`11.4 s / sec`** | Custom Tri-Silicon decoder with Diag-Ghost `D=64` + `.S` AMX (`2.22×` faster than PyTorch MPS's `130.8 s`, `61.3 dB` PSNR, `100.00% ≤ 1/255`) |
+| **Fast High-Quality (4-Step W4 + `SVG-EAR 25%` + HOLO-BIT, Full Grid)** | **~4.5 min (`214.3 s` DiT + `49.2 s` VAE)** | **`51.9 s / sec`** | Steps 1–2 exact dense (`58.2 s`), Steps 3–4 3-way sparse (**`47.3 s`**, **`198.8 tok/s`**, audio `cos = 0.9983`) |
+| **V-Cycle Multigrid 65% (`Mode A --merge-pct 65` + HOLO-BIT)** | **~3.0 min (`127.8 s` DiT + `49.2 s` VAE)** | **`35.1 s / sec`** | All 50 layers on all 4 steps, differential residual highway (**`29.7 s`** Step 4, **`294.5 eff tok/s`**) |
+| **Turbo Stack (`Mode B --merge-pct 65` + HOLO-BIT)** | **~2.8 min (`114.5 s` DiT + `49.2 s` VAE)** | **`32.5 s / sec`** | `19.0 s` coarse Step 1 + Multigrid + HOLO-BIT (**`328.7 eff tok/s`**, `28.6 s` Step 4) |
+| **Visual Decoding Alone (124 frames)** | **49.15 s** | **`9.5 s / sec`** | 1-chunk `2048×1` Zero-XP ANE (`S=4992`) + Diag-Ghost `D=64` + `.S` AMX (`2.66×` faster than PyTorch MPS's `130.8 s`, `61.61 dB` PSNR, `100.00% ≤ 1/255`) |
 | **1080p Broadcast Upscale (`build/h3_upscale` Metal `SPAN2x`)** | **Bare-Metal Metal (`61.1 dB` PSNR)** | — | Zero-PyTorch `64×48` implicit-GEMM `simdgroup_matrix` `SPAN2x` (`1.23×` faster than PyTorch MPS, `100% ≤ 1/255`) |
 
 ---
@@ -154,13 +154,13 @@ Every linear projection and exact dense attention pass executes across **GPU + D
 | **Stage 0.5** — Qwen3-VL Vision Tower (`3× DeepStack + 3D mRoPE`) | `11.3 s` (1 img) / `12.5 s` (2 imgs) | `~1.2 GiB` | `240` / `480` exact visual tokens |
 | **Stage 1** — 50L Qwen3-VL-32B Conditioner (`h3_qwen3_enc`, FP32 res) | `4.67 s` (103 tok) / `13.1 s` (544 vis+txt) | **`0.54 – 0.66 GiB`** | `22–41 tok/s`, lazy `pread()` vocab |
 | **Stage 2** — W4 4-Step Exact Dense + HOLO-BIT (`640×384`, 124f) | **`296.4 s` (`4.94 min`)** (`71.8 s` steady step) | **`3.07 GiB`** | `Attn=31.6 s`, `Lin=29.0/29.8/28.9 s`, `DMA=0 ms` |
-| **Stage 2** — W4 4-Step + `SVG-EAR 25%` + HOLO-BIT (`640×384`, 124f) | **`251.5 s` (`4.19 min`)** (`53.7 s` EAR step) | **`3.12 GiB`** | `175.2 tok/s` sparse, `149.6 eff tok/s` overall |
-| **Stage 2** — W4 4-Step Mode B Stack + HOLO-BIT (`640×384`, 124f) | **`183.0 s` (`3.05 min`)** (`32.5 s` Step 4) | **`3.51 GiB`** | **`205.7 eff tok/s`**, `DMA=0 ms` |
-| **Stage 3A** — Bare-Metal Tri-Silicon 36L VisualVAE (`h3_vae_dec`) | **`60.1 s`** (`124f` `640×384`) | **`2.91 GiB`** | Zero-Transpose ANE, `61.63 dB` PSNR (`100% ≤ 1/255`) |
+| **Stage 2** — W4 4-Step + `SVG-EAR 25%` + HOLO-BIT (Full Grid, 124f) | **`214.3 s` (`3.57 min`)** (`47.3 s` EAR step) | **`3.11 GiB`** | `198.8 tok/s` sparse, `58.2 s` dense, `Lin=24.8/25.5/26.8 s` |
+| **Stage 2** — W4 4-Step Mode B + V-Cycle MG 65% + HOLO-BIT (124f) | **`114.5 s` (`1.91 min`)** (`28.6 s` Step 4) | **`4.14 GiB`** | **`328.7 eff tok/s`**, `DMA=0 ms` |
+| **Stage 3A** — Bare-Metal Tri-Silicon 36L VisualVAE (`h3_vae_dec`) | **`49.15 s`** (`124f` `640×384`) | **`2.90 GiB`** | 1-chunk ANE `S=4992` + Diag-Ghost `D=64` + `.S` AMX, `61.61 dB` PSNR |
 | **Stage 3B** — BigVGAN Stereo AudioVAE (`32 kHz` stereo) | **`0.0 s` critical path** (`17 s` on E-cores) | `< 0.8 GiB` | 100% overlapped with Stage 3A |
-| **Stage 4** — Folded `SPAN2x` Broadcast VSR (`→ 1080p`) + 10-Bit Master | **`15.0 s`** (`39f`) / `~45 s` (`124f`) + `< 1 s` mux | `< 1.0 GiB` | Hardware 10-bit HEVC Main10 / ProRes 422 HQ |
-| **Full End-to-End 5.17 s Clip (4-Step W4 + `SVG-EAR 25%` + HOLO-BIT)** | **`~316 s` (`5.27 min`)** | **`3.12 GiB`** | Complete prompt → playable MP4 (`61.3 s/s`) |
-| **Full End-to-End 5.17 s Clip (4-Step W4 Mode B + HOLO-BIT)** | **`~248 s` (`4.13 min`)** | **`3.51 GiB`** | Complete prompt → playable MP4 (`48.0 s/s`) |
+| **Stage 4** — Bare-Metal Metal `SPAN2x` VSR (`build/h3_upscale`) | **`~1.64 s / 4f`** (`1.23×` faster than MPS) | `< 0.3 GiB` | `61.09 dB` PSNR (`100% ≤ 1/255`), zero PyTorch |
+| **Full End-to-End 5.17 s Clip (Full-Grid W4 + `SVG-EAR 25%` + HOLO-BIT)** | **`~268 s` (`4.47 min`)** | **`3.11 GiB`** | Complete prompt → playable MP4 (`51.9 s/s`) |
+| **Full End-to-End 5.17 s Clip (Mode B + MG 65% + HOLO-BIT)** | **`~168 s` (`2.80 min`)** | **`4.14 GiB`** | Complete prompt → playable MP4 (`32.5 s/s`) |
 
 ### 4. Verified Numerical Fidelity
 
