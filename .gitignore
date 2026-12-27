@@ -12,13 +12,23 @@ models/
 *.safetensors
 *.bin
 *.npy
+# ... except the noise map that `h3_generate.py --fast` needs
+!tools/small_map_480x256.bin
 
 # Generated media
 *.mp4
 *.mov
 *.wav
+*.m4a
+*.mp3
 *.raw
 *.png
+
+# What is made with it, not part of it
+films/
+keyframes/
+*.log
+*.zip
 
 # Python / OS noise
 __pycache__/

@@ -92,6 +92,8 @@ void h3_svgear_select_topk_cpu(const float *err_scores, uint16_t *topk_idx,
 
 // Bare-metal Dual-AMX Audio/Keyframe-Exact Block-Sparse FlashAttention-2 with optional
 // SVG-EAR Parameter-Free Linear Centroid Compensation (K_sum, V_sum) & Prompt-Key Logit Gain!
+// Only the first `rows` rows ask (0 = all). Every row can still be looked at. Used when the conditioning rows are frozen.
+void h3_amx_set_query_rows(uint32_t rows);
 void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
                            const uint16_t *topk_idx,
                            const __fp16 *K_sum, const __fp16 *V_sum,

@@ -156,6 +156,17 @@ def main():
     ap.add_argument("--last-frame", type=str, default=None, help="Image the video ends on (cover-cropped when --first-frame is also given)")
     ap.add_argument("--keyframe-t", type=float, default=0.999, help="Level the keyframe rows are held at (released model: 0.999)")
     ap.add_argument("--no-vision", action="store_true", help="Skip Qwen3-VL vision tower even when keyframes are provided")
+    # Optional reference pictures (MiniMax-H3 ref2va): character cards and places. Mode A only. See tools/h3_refs.py.
+    ap.add_argument("--card", action="append", default=[], metavar="FOLDER", help="Character card made by tools/h3_refs.py (repeat for more characters)")
+    ap.add_argument("--place", action="append", default=[], metavar="IMAGE", help="Picture of the place, with nobody recognizable in it")
+    ap.add_argument("--card-pictures", type=int, default=2, help="Pictures to use from each card (default 2)")
+    ap.add_argument("--ref-detail", type=float, default=1.0, help="Reference size, as a multiple of the canvas area (default 1.0; 2.0 costs twice the rows)")
+    ap.add_argument("--graft", type=str, default=None, help="Add the Ref2VA tables from tools/h3_ref_graft.py (a file, or auto for <dit>.ref.h3rg). Off by default: faces held as well without them")
+    ap.add_argument("--graft-blocks", type=str, default="25-49", help="Blocks that use them (default 25-49)")
+    ap.add_argument("--graft-scope", type=str, default="all", choices=["all", "refs"], help="Every row, or only the conditioning rows")
+    ap.add_argument("--no-graft", action="store_true", help="No Ref2VA tables (this is the default)")
+    ap.add_argument("--fast", action="store_true", help="First 5 of 8 steps on a two-thirds picture grid. Only 704x384 without a first or last frame; "
+                                                        "anything else is rendered at full size")
     # Stage 4: Broadcast Super-Resolution + Mastering
     ap.add_argument("--upscale", type=str, default="none", choices=["none", "2x", "1080p", "4k"],
                     help="Stage 4 Broadcast SPAN VSR upscaling (none, 2x, 1080p, 4k)")
@@ -168,6 +179,17 @@ def main():
     args = ap.parse_args()
 
     t_all = time.perf_counter()
+    fast_args = []
+    if args.fast:
+        small_map = os.path.join(os.path.dirname(os.path.abspath(__file__)), "small_map_480x256.bin")
+        why = ("only 704x384 has a size map" if (args.width, args.height) != (704, 384) else
+               "a first or last frame needs the full grid" if args.first_frame or args.last_frame else
+               "it is made for 8 steps in mode A" if args.steps != 8 or args.mode != "A" or args.coarse_steps > 0 or args.reuse_end > 0 else
+               f"{small_map} is missing" if not os.path.exists(small_map) else "")
+        if why:
+            print(f"[fast] rendering at full size: {why}", flush=True)
+        else:
+            fast_args = ["--small-steps", "5", "--small-scale", "0.667", "--small-map", small_map]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     models = os.path.join(root, args.models_dir) if not os.path.isabs(args.models_dir) else args.models_dir
 
@@ -188,6 +210,35 @@ def main():
         if not os.path.exists(p):
             print(f"ERROR: Missing required artifact: {p}", file=sys.stderr)
             sys.exit(1)
+
+    # Character cards and places: check everything they need before any work starts
+    ref_paths, graft_args = [], []
+    if args.card or args.place:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import h3_refs
+        eff_coarse = args.coarse_steps if args.coarse_steps >= 0 else (1 if args.mode == "B" else 0)
+        if eff_coarse > 0:
+            print("ERROR: --card / --place cannot use coarse pyramid steps (use --mode A or --coarse-steps 0)", file=sys.stderr)
+            sys.exit(1)
+        if args.no_vision or not os.path.exists(os.path.join(vis_dir, "vision_fp16.safetensors")):
+            print("ERROR: --card / --place need the vision tower (models/qwen3vl_vision): the prompt names the pictures", file=sys.stderr)
+            sys.exit(1)
+        cards = [h3_refs.load_card(c, args.card_pictures) for c in args.card]
+        ref_paths = [str(p) for c in cards for p in c["images"]] + list(args.place)
+        if len(ref_paths) > h3_refs.MAX_REFS:
+            print(f"ERROR: {len(ref_paths)} reference pictures; the model takes at most {h3_refs.MAX_REFS}. Use --card-pictures 1", file=sys.stderr)
+            sys.exit(1)
+        if args.graft and not args.no_graft:
+            graft = os.path.splitext(dit_path)[0] + ".ref.h3rg" if args.graft == "auto" else args.graft
+            if not os.path.exists(graft):
+                print(f"ERROR: {graft} is missing. Make it once with: uv run --with numpy tools/h3_ref_graft.py --dit {dit_path}", file=sys.stderr)
+                sys.exit(1)
+            graft_args = ["--graft", graft, "--graft-blocks", args.graft_blocks, "--graft-scope", args.graft_scope]
+        if "<Subject 1>" not in args.prompt:   # a plain prompt: put it into MiniMax's reference layout
+            anchors = [a for a, f in (("first", args.first_frame), ("last", args.last_frame)) if f]
+            args.prompt = h3_refs.compose(
+                [{"id": c["id"], "name": c["name"] or c["id"].title(), "look": c["look"], "n": len(c["images"])} for c in cards],
+                [""] * len(args.place), anchors, "", "", args.prompt, "")
 
     num_frames = args.frames
     while num_frames % 17 != 5:
@@ -236,15 +287,30 @@ def main():
                   f"in {time.perf_counter() - t_kf:.1f}s", flush=True)
 
         # ------------------------------------------------------------------
+        # Stage R (optional): reference pictures, encoded once per picture and size, then read from models/_ref_cache
+        # ------------------------------------------------------------------
+        ref_args = []
+        ref_images = []
+        if ref_paths:
+            t_ref = time.perf_counter()
+            ref_images, ref_lat, fresh = h3_refs.prepare(
+                vae_dir, ref_paths, args.width, args.height, args.ref_detail, os.path.join(models, "_ref_cache"))
+            refs_bin = os.path.join(tmp, "refs.bin")
+            h3_refs.write_refs(refs_bin, ref_lat)
+            ref_args = ["--refs", refs_bin, "--keyframe-t", str(args.keyframe_t)] + graft_args
+            print(f"[Stage R] {len(ref_images)} reference picture(s): {', '.join(f'{i.size[0]}x{i.size[1]}' for i in ref_images)} "
+                  f"({fresh} encoded, {len(ref_images) - fresh} from cache) in {time.perf_counter() - t_ref:.1f}s", flush=True)
+
+        # ------------------------------------------------------------------
         # Stage 0 / 0.5: Tokenize prompt (+ Qwen3-VL Vision Tower when keyframes & vision weights exist!)
         # ------------------------------------------------------------------
         enc_extra = []
         text_tag_args = []
         vis_weights = os.path.join(vis_dir, "vision_fp16.safetensors")
-        if kf_images and not args.no_vision and os.path.exists(vis_weights):
+        if (kf_images or ref_images) and not args.no_vision and os.path.exists(vis_weights):
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             from h3_vision import encode_fl2va_vision_pack
-            encode_fl2va_vision_pack(vis_dir, tok_dir, args.prompt, kf_images, tok_bin, tags_bin, vpack_bin)
+            encode_fl2va_vision_pack(vis_dir, tok_dir, args.prompt, kf_images + ref_images, tok_bin, tags_bin, vpack_bin)
             enc_extra = ["--vision-pack", vpack_bin]
             text_tag_args = ["--text-tags", tags_bin]
         else:
@@ -292,7 +358,7 @@ def main():
             dit_cmd.append("--riflex")
         if not args.ear:
             dit_cmd.append("--no-ear")
-        dit_cmd += kf_args + text_tag_args
+        dit_cmd += kf_args + ref_args + text_tag_args + fast_args
         if args.debug:
             dit_cmd.append("--debug")
         if args.no_ane:
@@ -369,7 +435,7 @@ def main():
                 "--seed", str(args.seed + 7919),
                 "--sparse-pct", str(hi_sparse),
             ]
-            hi_cmd += hi_kf_args + text_tag_args
+            hi_cmd += hi_kf_args + ref_args + text_tag_args
             if args.debug:
                 hi_cmd.append("--debug")
             if args.no_ane:
@@ -406,6 +472,11 @@ def main():
 
                 t_aud = time.perf_counter()
                 torch.set_num_threads(2)
+                # torch 2.16.0's oneDNN kernel generator fails on this decoder on Apple silicon
+                # ("bad err=15 in Xbyak::Error" = illegal immediate). Turn oneDNN off before the first
+                # attempt, so the decode succeeds while Stage 3A is still running instead of failing and
+                # being retried after it (+8 s per render). The retry further down stays as a backstop.
+                torch.backends.mkldnn.enabled = False
                 a_lat = torch.from_numpy(np.fromfile(aud_bin, dtype=np.float32).reshape(2, 32, T_aud))
                 if not torch.isfinite(a_lat).all():
                     raise RuntimeError(f"Non-finite audio latents detected ({int((~torch.isfinite(a_lat)).sum())} bad values)!")
@@ -530,7 +601,35 @@ def main():
 
         aud_thread.join()
         if audio_err:
-            raise audio_err[0]
+            # The picture is already decoded: never lose a finished render to an audio-decode failure.
+            # 1) keep the audio latents beside the output so the sound can be re-decoded later,
+            # 2) retry the decode with PyTorch's oneDNN/ACL CPU kernels turned off,
+            # 3) failing that, master the shot with silence and say so.
+            print(f"[Stage 3B] WARNING: audio decode failed: {audio_err[0]!r}", flush=True)
+            import shutil
+            keep = os.path.splitext(args.out)[0] + ".audio_latents.bin"
+            try:
+                shutil.copyfile(aud_bin, keep)
+                print(f"[Stage 3B] Saved audio latents to {keep} (shape 2x32x{T_aud}, float32)", flush=True)
+            except OSError as exc:
+                print(f"[Stage 3B] Could not save audio latents: {exc!r}", flush=True)
+            audio_err.clear()
+            try:
+                import torch
+                torch.backends.mkldnn.enabled = False
+                _decode_audio_bg()
+            except BaseException as exc:
+                audio_err.append(exc)
+            if audio_err:
+                print(f"[Stage 3B] WARNING: retry failed too ({audio_err[0]!r}); mastering with silence.", flush=True)
+                n = int(round(F_out / 24.0 * 32000))
+                with wave.open(wav_out, "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(32000)
+                    wf.writeframes(np.zeros((n, 2), dtype=np.int16).tobytes())
+            else:
+                print("[Stage 3B] Retry with oneDNN off succeeded.", flush=True)
         if audio_info:
             print(audio_info[0], flush=True)
 

@@ -1669,6 +1669,9 @@ static __fp16 *amx_ensure_vpack(uint32_t ktiles) {
     return g_amx_vpack_buf;
 }
 
+static uint32_t g_flash_query_rows = 0u;
+void h3_amx_set_query_rows(uint32_t rows) { g_flash_query_rows = rows; }
+
 void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
                            const uint16_t *topk_idx,
                            const __fp16 *K_sum, const __fp16 *V_sum,
@@ -1683,7 +1686,8 @@ void h3_amx_flash_attn_ear(const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 
     if (num_threads < 1) num_threads = 1;
     if (num_threads > 8) num_threads = 8;
 
-    const uint32_t qtiles = (seq_len + 31u) / 32u;
+    const uint32_t qrows  = (g_flash_query_rows > 0u && g_flash_query_rows < seq_len) ? g_flash_query_rows : seq_len;
+    const uint32_t qtiles = (qrows + 31u) / 32u;
     const uint32_t ktiles = (seq_len + 63u) / 64u;
     __fp16 *V_pack_scratch = amx_ensure_vpack(ktiles);
 

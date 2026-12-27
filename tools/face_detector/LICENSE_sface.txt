@@ -1,0 +1,3 @@
+sface_2021dec_int8.onnx is the SFace face recognition model from OpenCV Zoo
+https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface
+Licensed under the Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0

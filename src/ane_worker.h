@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,12 @@ void *h3_ane_input_iosurface(H3AneKernel *k);
 void *h3_ane_output_iosurface(H3AneKernel *k);
 void *h3_ane_input_iosurface_slot(H3AneKernel *k, int slot);
 void *h3_ane_output_iosurface_slot(H3AneKernel *k, int slot);
+
+// Multi-pass: extra ping-pong pairs on the SAME compiled model (no second compile or load).
+//   Pair p owns slots 2p and 2p+1. Pair 0 always exists; add pairs 1..H3_ANE_MAX_PASSES-1 in order.
+//   Lets a kernel compiled at the M1 SRAM sweet spot (S=4096) cover 2x or 3x the rows per slab.
+#define H3_ANE_MAX_PASSES 3
+int h3_ane_add_slot_pair(H3AneKernel *k, uint32_t pair); // 0 = ok, -1 = failed (kernel still usable)
 
 // Compile a reusable weight-free dynamic exact dense FlashAttention-2 MIL kernel on ANE:
 //   Input IOSurface:  [1, head_dim, 1, 3 * seq_pad] fp16 = concat(Q^T, K^T, V^T) along spatial axis
@@ -86,6 +93,37 @@ int h3_ane_run_attn_ear_heads(H3AneKernel *k,
                               float prompt_gain);
 
 void h3_ane_destroy(H3AneKernel *k);
+
+// Other programs use the Neural Engine too (macOS studies every new video on it, for one). Its share of a block is fixed and
+// everything waits for it, so one busy neighbor made a step 2.4x slower. The guard leaves the ANE out for a while when it is much
+// slower than the GPU and the CPU on their shares, then tries it again. H3_ANE_GUARD=0 turns it off.
+typedef struct { int on; uint32_t hold, len, slow, held, holds; } H3AneGuard;
+
+static inline void h3_ane_guard_init(H3AneGuard *g)
+{
+    const char *e = getenv("H3_ANE_GUARD");
+    g->on = !(e && atoi(e) == 0);
+    g->hold = g->len = g->slow = g->held = g->holds = 0u;
+}
+
+// Before a block: 1 = leave the ANE out of this one
+static inline int h3_ane_guard_skip(H3AneGuard *g)
+{
+    if (!g->on || g->hold == 0u) return 0;
+    g->hold--; g->held++;
+    return 1;
+}
+
+// After a block that used the ANE: its linear time and that of the slower of GPU and CPU. Without the ANE the other two take
+// 1.5x (video model) to 1.7x (decoder) as long, so past 1.8x it is in the way. Three slow blocks in a row start a pause of 16; a slow retry makes it 32.
+static inline void h3_ane_guard_report(H3AneGuard *g, double ms_ane, double ms_others)
+{
+    if (!g->on || ms_ane <= 1.0 || ms_others <= 1.0) return;
+    if (ms_ane <= 1.8 * ms_others) { g->slow = 0u; g->len = 0u; return; }
+    if (++g->slow < (g->len ? 1u : 3u)) return;
+    g->len = g->len ? 32u : 16u;
+    g->hold = g->len; g->slow = 0u; g->holds++;
+}
 
 #ifdef __cplusplus
 }

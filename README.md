@@ -11,6 +11,8 @@ Running **MiniMax-H3** (a 65B+ parameter multimodal video+audio stack) normally 
 - **Text to Video + Synchronized Stereo Sound:** Describe a scene, its ambient soundscape, foley, or dialogue, and render a ready-to-play MP4 with matched stereo audio.
 - **Animate From First & Last Frames (`fl2va`):** Pass a starting image, an ending image, or both, and generate smooth motion bridging them.
 - **Built-In Broadcast Upscaling & Mastering:** Upscale clips to crisp **1080p or 4K** using pre-folded `SPAN2x` super-resolution with temporal anti-shimmer, then master straight to **10-bit HEVC Main10** or **10-bit 4:2:2 ProRes 422 HQ** with 48 kHz broadcast stereo audio.
+- **The Same Characters in Every Shot (`--card`, `--place`):** Make a card from one or two stills of an invented character and pass it to every render. The model sees the pictures next to the prompt, so face, hair and clothes stay the same from shot to shot. A picture of the place does that for the set.
+- **Films, Not Just Clips (`tools/film/film.py`):** One text file holds the scenes, shots, voices and cues of a film. The tool renders what is missing, checks every face against its card, puts one voice per character onto the lips, and cuts and mixes the movie.
 - **Uses the Whole Chip at Once:** Instead of leaving half your Mac idle while the GPU grinds, `h3-t6000` splits every layer simultaneously across the **GPU, CPU matrix coprocessors (Dual-AMX), and Apple Neural Engine (ANE)** while streaming weights cleanly from the SSD with zero stall.
 
 ---
@@ -79,7 +81,7 @@ uv run --with torch --with numpy --with safetensors --with huggingface_hub pytho
 
 **Fast 5.17 s Clip (4-Step W4 + Stereo MP4, ~6.4–6.8 min end-to-end):**
 ```bash
-caffeinate -i uv run --with torch --with diffusers --with accelerate --with tokenizers --with safetensors --with numpy --with pillow \
+caffeinate -i uv run --with torch --with diffusers --with accelerate --with 'tokenizers<1' --with safetensors --with numpy --with pillow \
   tools/h3_generate.py \
   --prompt "integrated_multimodal_description: [Shot 1] A cinematic medium-wide tracking shot of a golden retriever running joyfully along a sunlit sandy beach at golden hour, warm orange sunlight sparkling across gentle turquoise ocean waves rolling onto the wet shoreline, soft sea spray in the air, natural film grain, shallow depth of field. overall_soundscape: Rhythmic ocean waves breaking and washing over sand, soft coastal breeze, and light pawsteps on wet beach sand. non_diegetic_music: N/A" \
   --height 384 --width 640 --frames 124 --steps 4 --shift-v 6.0 --shift-a 3.0 --sparse-pct 25 --mode A --seed 42 \
@@ -89,7 +91,7 @@ caffeinate -i uv run --with torch --with diffusers --with accelerate --with toke
 
 **Highest-Quality 1080p 10-Bit Broadcast Render (W8 8-Step + `SPAN2x` + HEVC Main10):**
 ```bash
-caffeinate -i uv run --with torch --with diffusers --with transformers --with accelerate --with tokenizers --with safetensors --with numpy --with pillow \
+caffeinate -i uv run --with torch --with diffusers --with transformers --with accelerate --with 'tokenizers<1' --with safetensors --with numpy --with pillow \
   tools/h3_generate.py \
   --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
   --dit models/minimax_h3_dit_w8_8step.h3m1 \
@@ -100,7 +102,7 @@ caffeinate -i uv run --with torch --with diffusers --with transformers --with ac
 
 **Animate From a Starting (and/or Ending) Image (`fl2va`):**
 ```bash
-caffeinate -i uv run --with torch --with diffusers --with transformers --with accelerate --with tokenizers --with safetensors --with numpy --with pillow \
+caffeinate -i uv run --with torch --with diffusers --with transformers --with accelerate --with 'tokenizers<1' --with safetensors --with numpy --with pillow \
   tools/h3_generate.py \
   --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
   --first-frame keyframes/start.png \
@@ -112,6 +114,27 @@ caffeinate -i uv run --with torch --with diffusers --with transformers --with ac
 - Pass `--last-frame keyframes/end.png` as well to bridge two keyframes (`--first-frame` is stretched to the canvas; `--last-frame` given together with it is cover-cropped, matching the released model rule).
 - Pass `--master prores` for 10-bit 4:2:2 ProRes 422 HQ `.mov` delivery, or `--pytorch-vae` to fall back to the legacy PyTorch MPS VisualVAE decoder.
 - See `PROMPTING_TEMPLATE.md` for ready-to-use prompt templates covering T2VA, I2VA, FL2VA, dialogue, and ProRes mastering.
+
+### 4. Keep a Character the Same From Shot to Shot
+
+```bash
+# Once: a card from one or two stills. A box after the @ cuts the character out (left,top,right,bottom as fractions)
+uv run --with pillow tools/h3_refs.py card films/demo ANNA --name Anna --look "a woman in her thirties, short dark hair, grey wool coat" \
+  --face keyframes/closeup.png@.15,0,.53,.62 --body keyframes/wide.png@.38,0,.97,1
+
+# Every render with her in it
+caffeinate -i uv run --with torch --with diffusers --with transformers --with accelerate --with 'tokenizers<1' --with safetensors --with numpy --with pillow \
+  tools/h3_generate.py --prompt "integrated_multimodal_description: [Shot 1] ... overall_soundscape: ... non_diegetic_music: N/A" \
+  --card films/demo/cards/ANNA --dit models/minimax_h3_dit_w8_8step.h3m1 --steps 8 --shift-v 12.0 --sparse-pct 25 --mode A \
+  --width 704 --height 384 --frames 73 --fast --out shot.mp4
+```
+- `--card` can be repeated for more characters, `--place FILE` adds a picture of the set. Up to nine pictures in all, and they work together with `--first-frame` and `--last-frame`.
+- Cards are for invented characters. The card command only takes stills from the film's own folder, and a place picture with a recognizable face in it is refused.
+- `--fast` computes the first 5 of 8 steps on a grid two thirds as wide and high, and the rest at full size: 382 s instead of 508 s for the 8 steps of a 3-second shot with two characters. It works at 704x384 with 8 steps, without a first or last frame; anything else is rendered at full size.
+
+### 5. Make a Whole Film
+
+`uv run tools/film/film.py films/demo/demo.toml status` shows what a film still needs. `render` makes the missing shots, `check` compares every face with its card, `tts` and `sync` give each character one voice and put it onto the lips, and `assemble` cuts and mixes the movie. All commands are at the top of `tools/film/film.py`.
 
 ---
 
@@ -145,6 +168,16 @@ Every linear projection and exact dense attention pass executes across **GPU + D
 | **Tri-Silicon `Diag-Ghost` Dense FlashAttn-2 (`S = 9,472`, 56 heads)** | `1,890 → 610.6 ms/blk` (**`~30.5 s/step`**, `128.6 tok/s`) | **`3.10×`** (`cos = 0.999998–1.000000`) |
 | **3-Way `Diag-Ghost` + `G=12` ANE `SVG-EAR` Sparse FlashAttn (`S = 9,472`, 25%)** | `1,144 → 239.2 ms/blk` (**`~12.0 s/step`**, **`56.8 s/step` total**, `166.7 tok/s`) | **`~7.9×` vs GPU dense** (`cos = 0.9951`) |
 | **Bare-Metal Tri-Silicon 36L ViT VisualVAE (`h3_vae_dec`, 124f)** | `130.8 s → 60.14 s` (`G=33.1/A=33.6/N=29.4 s`, `Attn=14.7 s`) | **`2.18×`** (`61.63 dB` PSNR, `100.00% ≤ 1/255`) |
+
+**What the second and the third processor bring.** One block of the real W8 model with full attention. The four sets of processors take turns in random order within one render, each with its better schedule, so heat and other programs hit all of them alike (`tools/parity/run_processors.sh`):
+
+| Clip | GPU alone | GPU + AMX | GPU + ANE | All three |
+|---|---:|---:|---:|---:|
+| 1.6 s | 1,055 ms | 1.73× | 1.56× | **2.57×** (411 ms) |
+| 3.0 s | 1,958 ms | 1.86× | 1.73× | **2.56×** (764 ms) |
+| 5.2 s | 3,639 ms | 1.94× | 1.53× | **2.45×** (1,484 ms) |
+
+What a block adds differs by less than 1% from the GPU's own result.
 
 ### 3. End-to-End Real-Weight Pipeline Timings (M1 Pro 16 GB)
 
@@ -191,3 +224,11 @@ Every linear projection and exact dense attention pass executes across **GPU + D
    make run-ane   # Direct ANE dynamic MIL matmul + exact dense attention spike & Tri-Silicon bench
    ```
    Layout, rotary positions, row packing, and noise mixing for `fl2va` keyframes are checked against diffusers by `tools/parity/check_keyframe_layout.py` (fitting and encoding live in `tools/h3_keyframes.py`).
+
+---
+
+## Trio: Any Model on All Three Engines
+
+This engine was written by hand for one video model. [Trio](https://github.com/blakesabatinelli/trio) does the same for any model that is written down once: a small language that says what one attention head and one feed-forward unit do, and a compiler and runtime that share the work between the GPU, AMX and the Neural Engine. The first use is language models on a laptop. A 27B model with ternary weights reads prompts 2.9× as fast as in MLX on the same M1 Pro.
+
+Trio is developed in the folder [`trio/`](trio/) of this repository and published on its own at the link above. `trio/run_trio.sh` compares it with this engine on real layers of the video model.

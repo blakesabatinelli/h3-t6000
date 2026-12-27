@@ -1,6 +1,7 @@
 #include "dit_scheduler.h"
 #include "h3_common.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -109,11 +110,35 @@ void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, 
                            uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag,
                            int riflex)
 {
+    h3_layout_build_refs(L, T_lat, H_patch, W_patch, num_audio, num_text, coarse_2x2,
+                         num_keyframes, anchor_is_last, keyframe_tag, riflex, 0u, NULL, NULL);
+}
+
+// Aspect-normalized spatial rotary grid of one image, the rule every MiniMax-H3 frame follows whatever its size
+static void spatial_grid(double *g, uint32_t n, uint32_t n_other)
+{
+    const double lat = (double)(n * 2u), sqrt_area = sqrt(lat * (double)(n_other * 2u));
+    const double ratio = lat / sqrt_area, left = (1.0 - ratio) * 0.5;
+    for (uint32_t i = 0; i < n; ++i) g[i] = (left + (double)i * ratio / (double)n) * 32.0;
+}
+
+void h3_layout_build_refs(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
+                          uint32_t num_audio, uint32_t num_text, int coarse_2x2,
+                          uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag,
+                          int riflex, uint32_t num_refs, const uint32_t *ref_h, const uint32_t *ref_w)
+{
     memset(L, 0, sizeof(*L));
     if (coarse_2x2 || anchor_is_last == NULL) num_keyframes = 0u;
     if (num_keyframes > H3_MAX_KEYFRAMES) num_keyframes = H3_MAX_KEYFRAMES;
+    if (coarse_2x2 || ref_h == NULL || ref_w == NULL) num_refs = 0u;
+    if (num_refs > H3_MAX_REFS) num_refs = H3_MAX_REFS;
+    uint32_t ref_rows = 0u;
+    for (uint32_t i = 0; i < num_refs; ++i) ref_rows += ref_h[i] * ref_w[i];
     const uint32_t kf_rows_per_frame = H_patch * W_patch;
-    const uint32_t kf_rows = num_keyframes * kf_rows_per_frame;
+    const uint32_t kf_frame_rows = num_keyframes * kf_rows_per_frame;
+    const uint32_t kf_rows = kf_frame_rows + ref_rows;
+    // Rotary origin of everything that is generated: the text rows, then one slot per reference
+    const double media0 = (double)num_text + (double)num_refs;
     uint32_t H_eff = coarse_2x2 ? ((H_patch + 1u) / 2u) : H_patch;
     uint32_t W_eff = coarse_2x2 ? ((W_patch + 1u) / 2u) : W_patch;
 
@@ -126,6 +151,8 @@ void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, 
 
     L->num_keyframes      = num_keyframes;
     L->num_keyframe_rows  = kf_rows;
+    L->num_refs           = num_refs;
+    L->num_ref_rows       = ref_rows;
     L->keyframe_row_start = L->num_video + num_audio + num_text;
 
     uint32_t raw_seq = L->num_video + num_audio + num_text + kf_rows;
@@ -175,7 +202,7 @@ void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, 
 
     static const double FPER_LAT[5] = { 1.0, 4.0, 4.0, 4.0, 4.0 };
     double *t_grid = (double *)malloc((size_t)T_lat * sizeof(double));
-    double t_acc = (double)num_text;
+    double t_acc = media0;
     for (uint32_t t = 0; t < T_lat; ++t) {
         t_grid[t] = t_acc;
         t_acc += (5.0 / 3.0) * FPER_LAT[t % 5u];
@@ -223,7 +250,7 @@ void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, 
         uint32_t s  = L->num_video + a;
         uint32_t ch = (a >= half_a) ? 1u : 0u;
         uint32_t at = (a >= half_a) ? (a - half_a) : a;
-        double ft   = (double)num_text + (double)at;
+        double ft   = media0 + (double)at;
         double fw   = (ch == 0u) ? w_grid[0] : w_grid[W_patch - 1u];
         L->token_tags[s] = 2u;
         fill_rope_row(L->rope_cos, L->rope_sin, inv_freq_t, inv_freq_s, s, (float)ft, 0.0f, (float)fw);
@@ -240,11 +267,11 @@ void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, 
     // 4. Keyframe conditioning rows (fl2va): one full frame of patches per keyframe, all at one rotary time.
     //    "first" sits at the origin of the media clock (= num_text); "last" at origin + total span - 5/3,
     //    matching MiniMaxH3PrepareLayoutStep.build_packed_sequence in diffusers.
-    if (kf_rows > 0u) {
+    if (kf_frame_rows > 0u) {
         double total_span = 0.0;
         for (uint32_t t = 0; t < T_lat; ++t) total_span += (5.0 / 3.0) * FPER_LAT[t % 5u];
         for (uint32_t i = 0; i < num_keyframes; ++i) {
-            double anchor = (double)num_text + (anchor_is_last[i] ? (total_span - 5.0 / 3.0) : 0.0);
+            double anchor = media0 + (anchor_is_last[i] ? (total_span - 5.0 / 3.0) : 0.0);
             for (uint32_t h = 0; h < H_patch; ++h) {
                 for (uint32_t w = 0; w < W_patch; ++w) {
                     uint32_t s = L->keyframe_row_start + i * kf_rows_per_frame + h * W_patch + w;
@@ -253,6 +280,24 @@ void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, 
                 }
             }
         }
+    }
+
+    // 5. Reference rows (ref2va): each image on its own aspect-normalized grid, at its own slot of the rotary clock,
+    //    matching MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence in diffusers.
+    uint32_t ref_row = L->keyframe_row_start + kf_frame_rows;
+    for (uint32_t i = 0; i < num_refs; ++i) {
+        double *rh = (double *)malloc((size_t)ref_h[i] * sizeof(double));
+        double *rw = (double *)malloc((size_t)ref_w[i] * sizeof(double));
+        spatial_grid(rh, ref_h[i], ref_w[i]);
+        spatial_grid(rw, ref_w[i], ref_h[i]);
+        const float slot = (float)((double)num_text + (double)i);
+        for (uint32_t h = 0; h < ref_h[i]; ++h) {
+            for (uint32_t w = 0; w < ref_w[i]; ++w, ++ref_row) {
+                L->token_tags[ref_row] = keyframe_tag;
+                fill_rope_row(L->rope_cos, L->rope_sin, inv_freq_t, inv_freq_s, ref_row, slot, (float)rh[h], (float)rw[w]);
+            }
+        }
+        free(rh); free(rw);
     }
 
     free(h_grid); free(w_grid); free(t_grid);
@@ -406,6 +451,147 @@ void h3_pyramid_downsample_2x2(const float *x_full, float *x_coarse,
 
     free(CH_f); free(CW_f); free(CH_c); free(CW_c);
     free(imgF); free(specF); free(tmpF); free(specC); free(imgC); free(tmpC);
+}
+
+// One [2H, 2W] channel plane of a patchified frame (H*W rows of C_patch) and back
+static void patch_plane_get(const float *rows, float *img, uint32_t H_p, uint32_t W_p, uint32_t C_patch, uint32_t ch)
+{
+    const uint32_t W = W_p * 2u;
+    for (uint32_t hp = 0; hp < H_p; ++hp)
+        for (uint32_t wp = 0; wp < W_p; ++wp) {
+            const float *r = rows + ((size_t)hp * W_p + wp) * C_patch + ch * 4u;
+            float *d = img + (size_t)(hp * 2u) * W + wp * 2u;
+            d[0] = r[0]; d[1] = r[1]; d[W] = r[2]; d[W + 1u] = r[3];
+        }
+}
+
+static void patch_plane_put(float *rows, const float *img, uint32_t H_p, uint32_t W_p, uint32_t C_patch, uint32_t ch)
+{
+    const uint32_t W = W_p * 2u;
+    for (uint32_t hp = 0; hp < H_p; ++hp)
+        for (uint32_t wp = 0; wp < W_p; ++wp) {
+            float *r = rows + ((size_t)hp * W_p + wp) * C_patch + ch * 4u;
+            const float *d = img + (size_t)(hp * 2u) * W + wp * 2u;
+            r[0] = d[0]; r[1] = d[1]; r[2] = d[W]; r[3] = d[W + 1u];
+        }
+}
+
+static void spectral_resize(const float *src, float *dst, uint32_t T, uint32_t Ha_p, uint32_t Wa_p,
+                            uint32_t Hb_p, uint32_t Wb_p, uint32_t C_patch, float scale, float taper)
+{
+    const uint32_t Ha = Ha_p * 2u, Wa = Wa_p * 2u, Hb = Hb_p * 2u, Wb = Wb_p * 2u;
+    const uint32_t Hm = Ha < Hb ? Ha : Hb, Wm = Wa < Wb ? Wa : Wb;   // the band both grids can hold
+    const size_t na = (size_t)Ha * Wa, nb = (size_t)Hb * Wb, n = na > nb ? na : nb;
+    float *CHa = (float *)malloc((size_t)Ha * Ha * 4u), *CWa = (float *)malloc((size_t)Wa * Wa * 4u);
+    float *CHb = (float *)malloc((size_t)Hb * Hb * 4u), *CWb = (float *)malloc((size_t)Wb * Wb * 4u);
+    float *img = (float *)malloc(n * 4u), *sa = (float *)malloc(n * 4u), *sb = (float *)malloc(n * 4u), *tmp = (float *)malloc(n * 4u);
+    float *wh = (float *)malloc((size_t)Hm * 4u), *ww = (float *)malloc((size_t)Wm * 4u);
+    build_ortho_dct2_mat(CHa, Ha); build_ortho_dct2_mat(CWa, Wa);
+    build_ortho_dct2_mat(CHb, Hb); build_ortho_dct2_mat(CWb, Wb);
+    for (uint32_t i = 0; i < Hm; ++i) {
+        const float u = taper > 0.0f ? (((float)i + 0.5f) / (float)Hm - (1.0f - taper)) / taper : 0.0f;
+        wh[i] = u > 0.0f ? 0.5f * (1.0f + cosf((float)M_PI * u)) : 1.0f;
+    }
+    for (uint32_t j = 0; j < Wm; ++j) {
+        const float u = taper > 0.0f ? (((float)j + 0.5f) / (float)Wm - (1.0f - taper)) / taper : 0.0f;
+        ww[j] = u > 0.0f ? 0.5f * (1.0f + cosf((float)M_PI * u)) : 1.0f;
+    }
+    const size_t fa = (size_t)Ha_p * Wa_p * C_patch, fb = (size_t)Hb_p * Wb_p * C_patch;
+    for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t ch = 0; ch < C_patch / 4u; ++ch) {
+            patch_plane_get(src + (size_t)t * fa, img, Ha_p, Wa_p, C_patch, ch);
+            dct2_fwd_2d(img, sa, tmp, CHa, CWa, Ha, Wa);
+            memset(sb, 0, nb * 4u);
+            for (uint32_t i = 0; i < Hm; ++i)
+                for (uint32_t j = 0; j < Wm; ++j)
+                    sb[(size_t)i * Wb + j] = scale * wh[i] * ww[j] * sa[(size_t)i * Wa + j];
+            dct2_inv_2d(sb, img, tmp, CHb, CWb, Hb, Wb);
+            patch_plane_put(dst + (size_t)t * fb, img, Hb_p, Wb_p, C_patch, ch);
+        }
+    free(CHa); free(CWa); free(CHb); free(CWb); free(img); free(sa); free(sb); free(tmp); free(wh); free(ww);
+}
+
+void h3_spectral_shrink(const float *x_full, float *x_small, uint32_t T, uint32_t H_p, uint32_t W_p,
+                        uint32_t Hs_p, uint32_t Ws_p, uint32_t C_patch, float scale)
+{
+    spectral_resize(x_full, x_small, T, H_p, W_p, Hs_p, Ws_p, C_patch, scale, 0.0f);
+}
+
+void h3_spectral_grow(const float *x_small, float *x_full, uint32_t T, uint32_t H_p, uint32_t W_p,
+                      uint32_t Hs_p, uint32_t Ws_p, uint32_t C_patch, float gain, float taper)
+{
+    spectral_resize(x_small, x_full, T, Hs_p, Ws_p, H_p, W_p, C_patch, gain, taper);
+}
+
+int h3_small_map_load(const char *path, H3SmallMap *map)
+{
+    memset(map, 0, sizeof(*map));
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "FATAL: cannot open %s\n", path); return 1; }
+    uint32_t h[5];   // magic 'H3SM', version, knots, small height and width in patches; then radii, then matrices
+    int ok = fread(h, 4u, 5u, f) == 5u && h[0] == 0x4D534833u && h[1] == 1u && h[2] >= 1u && h[2] <= 64u;
+    if (ok) {
+        map->knots = h[2]; map->Hs_p = h[3]; map->Ws_p = h[4];
+        map->radius = (float *)malloc((size_t)h[2] * 4u);
+        map->m = (float *)malloc((size_t)h[2] * 576u * 4u);
+        ok = map->radius && map->m && fread(map->radius, 4u, h[2], f) == h[2] && fread(map->m, 4u, (size_t)h[2] * 576u, f) == (size_t)h[2] * 576u;
+        for (uint32_t k = 1u; ok && k < h[2]; ++k) ok = map->radius[k] > map->radius[k - 1u];
+    }
+    fclose(f);
+    if (!ok) { fprintf(stderr, "FATAL: %s is not a small-grid map\n", path); h3_small_map_free(map); }
+    return !ok;
+}
+
+void h3_small_map_free(H3SmallMap *map)
+{
+    free(map->radius); free(map->m);
+    memset(map, 0, sizeof(*map));
+}
+
+void h3_spectral_grow_mapped(const float *x_small, float *x_full, uint32_t T, uint32_t H_p, uint32_t W_p,
+                             uint32_t Hs_p, uint32_t Ws_p, const H3SmallMap *map)
+{
+    const uint32_t Ha = Hs_p * 2u, Wa = Ws_p * 2u, Hb = H_p * 2u, Wb = W_p * 2u;
+    const size_t na = (size_t)Ha * Wa, nb = (size_t)Hb * Wb;
+    const float r = sqrtf((float)nb / (float)na);
+    float *CHa = (float *)malloc((size_t)Ha * Ha * 4u), *CWa = (float *)malloc((size_t)Wa * Wa * 4u);
+    float *CHb = (float *)malloc((size_t)Hb * Hb * 4u), *CWb = (float *)malloc((size_t)Wb * Wb * 4u);
+    float *img = (float *)malloc(nb * 4u), *tmp = (float *)malloc(nb * 4u), *sb = (float *)malloc(nb * 4u);
+    float *sa = (float *)malloc(na * 24u * 4u), *so = (float *)malloc(na * 24u * 4u);
+    build_ortho_dct2_mat(CHa, Ha); build_ortho_dct2_mat(CWa, Wa);
+    build_ortho_dct2_mat(CHb, Hb); build_ortho_dct2_mat(CWb, Wb);
+    const size_t fa = (size_t)Hs_p * Ws_p * 96u, fb = (size_t)H_p * W_p * 96u;
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t ch = 0; ch < 24u; ++ch) {
+            patch_plane_get(x_small + (size_t)t * fa, img, Hs_p, Ws_p, 96u, ch);
+            dct2_fwd_2d(img, sa + (size_t)ch * na, tmp, CHa, CWa, Ha, Wa);
+        }
+        for (uint32_t i = 0; i < Ha; ++i)
+            for (uint32_t j = 0; j < Wa; ++j) {
+                const float a = (float)i / (float)Ha, b = (float)j / (float)Wa, rad = a > b ? a : b;
+                uint32_t k = 0u;
+                while (k + 1u < map->knots && map->radius[k + 1u] <= rad) ++k;
+                const uint32_t k1 = k + 1u < map->knots ? k + 1u : k;
+                float u = k1 > k ? (rad - map->radius[k]) / (map->radius[k1] - map->radius[k]) : 0.0f;
+                if (u < 0.0f) u = 0.0f;
+                if (u > 1.0f) u = 1.0f;
+                const float *m0 = map->m + (size_t)k * 576u, *m1 = map->m + (size_t)k1 * 576u;
+                const size_t q = (size_t)i * Wa + j;
+                for (uint32_t o = 0; o < 24u; ++o) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < 24u; ++c)
+                        acc += ((1.0f - u) * m0[o * 24u + c] + u * m1[o * 24u + c]) * sa[(size_t)c * na + q];
+                    so[(size_t)o * na + q] = r * acc;
+                }
+            }
+        for (uint32_t ch = 0; ch < 24u; ++ch) {
+            memset(sb, 0, nb * 4u);
+            for (uint32_t i = 0; i < Ha; ++i) memcpy(sb + (size_t)i * Wb, so + (size_t)ch * na + (size_t)i * Wa, (size_t)Wa * 4u);
+            dct2_inv_2d(sb, img, tmp, CHb, CWb, Hb, Wb);
+            patch_plane_put(x_full + (size_t)t * fb, img, H_p, W_p, 96u, ch);
+        }
+    }
+    free(CHa); free(CWa); free(CHb); free(CWb); free(img); free(tmp); free(sb); free(sa); free(so);
 }
 
 void h3_pyramid_upsample_renoise_tapered(const float *x0_coarse, const float *eps_full, float *x_next_full,
@@ -587,6 +773,31 @@ void h3_taylor_record_stage(H3TaylorCache *tc, uint32_t stage_idx,
             qr[d] = (int8_t)q;
         }
     }
+}
+
+void h3_taylor_stage_drift(const H3TaylorCache *tc, uint32_t stage_idx, const float *h_in, const float *h_out,
+                           uint32_t row0, uint32_t row1, float u_cur, float rel[3])
+{
+    const int have1 = tc->history_len >= 1;
+    const int have2 = tc->history_len >= 2 && fabsf(tc->sigma_prev1 - tc->sigma_prev2) > 1e-5f;
+    const float al = have2 ? (u_cur - tc->sigma_prev1) / (tc->sigma_prev1 - tc->sigma_prev2) : 0.0f;
+    double sr = 0.0, sh = 0.0, s0 = 0.0, s1 = 0.0;
+    for (uint32_t r = row0; r < row1; ++r) {
+        const float  *pi = h_in  + (size_t)r * H3_HIDDEN_SIZE, *po = h_out + (size_t)r * H3_HIDDEN_SIZE;
+        const int8_t *q1 = tc->res_prev1_q8[stage_idx] + (size_t)r * H3_HIDDEN_SIZE;
+        const int8_t *q2 = tc->res_prev2_q8[stage_idx] + (size_t)r * H3_HIDDEN_SIZE;
+        const float c1 = tc->res_prev1_sc[stage_idx][r], c2 = tc->res_prev2_sc[stage_idx][r];
+        float ar = 0.0f, ah = 0.0f, a0 = 0.0f, a1 = 0.0f;
+        for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) {
+            const float R = po[d] - pi[d], R1 = have1 ? (float)q1[d] * c1 : 0.0f, R2 = have2 ? (float)q2[d] * c2 : 0.0f;
+            const float e0 = R - R1, e1 = e0 - al * (R1 - R2);
+            ar += R * R; ah += po[d] * po[d]; a0 += e0 * e0; a1 += e1 * e1;
+        }
+        sr += ar; sh += ah; s0 += a0; s1 += a1;
+    }
+    rel[0] = have1 ? (float)sqrt(s0 / (sr + 1e-30)) : -1.0f;
+    rel[1] = have2 ? (float)sqrt(s1 / (sr + 1e-30)) : -1.0f;
+    rel[2] = (float)sqrt(sr / (sh + 1e-30));
 }
 
 void h3_taylor_advance_step(H3TaylorCache *tc, float sigma_cur) {

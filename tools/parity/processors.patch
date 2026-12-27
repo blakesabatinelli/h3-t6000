@@ -1,0 +1,722 @@
+--- a/src/h3_block.h	2026-12-26 17:55:14.829233208 -0600
++++ c/src/h3_block.h	2026-12-26 18:31:25.455254221 -0600
+@@ -98,6 +98,8 @@
+ //   the caller passes seqLen = live rows (multiple of 64) with validSeqLen still the full count. 0 = off.
+ //   frozenKV: K then V, each [56 heads][frozen rows][128] half.
+ @property (nonatomic) int      frozenMode;
++- (void)setOverlapStep:(uint32_t)step;   // H3_OVERLAP=test only: tells the engine which step it is on
++- (void)overlapReport;                   // H3_OVERLAP=test only: result of the bit-for-bit check, after the first step
+ @property (nonatomic, readonly) uint32_t aneHeldBlocks;   // blocks that left the ANE out because another program had it
+ @property (nonatomic) uint32_t frozenFrom;
+ @property (nonatomic, strong) id<MTLBuffer> frozenKV;
+--- a/src/h3_block.mm	2026-12-26 17:55:14.834889791 -0600
++++ c/src/h3_block.mm	2026-12-26 18:31:25.491636784 -0600
+@@ -156,6 +156,17 @@
+     return NO;
+ }
+ 
++#define H3_OV_MAX 12u   // most slabs in one batch (Q, K and V)
++
++// Wait until `ev` has reached `value`: a short spin, then asleep. NO after 20 s, which only a failed GPU can cause.
++static BOOL h3_event_wait(id<MTLSharedEvent> ev, uint64_t value) {
++    for (int i = 0; i < 200; ++i) {
++        if (ev.signaledValue >= value) return YES;
++        __asm__ volatile("yield");
++    }
++    return [ev waitUntilSignaledValue:value timeoutMS:20000u];
++}
++
+ // Persistent single-thread ANE executor (zero per-slab pthread_create/join!)
+ // Supports BOTH linear slab eval (mode=0) AND multi-head exact dense FlashAttention (mode=1)!
+ typedef struct {
+@@ -183,6 +194,11 @@
+     float            prompt_gain;
+     double           ms_eval;
+     int              rc;
++    // Mode 3 (H3_OVERLAP): `count` slabs in a row, each as soon as the GPU has unpacked its weights
++    uint32_t         count;
++    __unsafe_unretained id<MTLSharedEvent> evGpu, evAne;
++    uint64_t         baseGpu, baseAne;
++    double           ms_busy, t_done[H3_OV_MAX];
+ } H3AneRunner;
+ 
+ static H3AneRunner g_ane_runner = {
+@@ -219,6 +235,22 @@
+             for (uint32_t p = 0; p < g_ane_runner.passes && rcAll == 0; ++p)
+                 rcAll = h3_ane_eval_slot(g_ane_runner.kern, g_ane_runner.slot + 2 * (int)p);
+             g_ane_runner.rc = rcAll;
++        } else if (g_ane_runner.mode == 3) {
++            @autoreleasepool {
++                int rcAll = 0;
++                double busy = 0.0;
++                for (uint32_t s = 0; s < g_ane_runner.count; ++s) {
++                    if (s > 0u && rcAll == 0 && !h3_event_wait(g_ane_runner.evGpu, g_ane_runner.baseGpu + s)) rcAll = -2;
++                    const double te = h3_now_sec();
++                    for (uint32_t p = 0; p < g_ane_runner.passes && rcAll == 0; ++p)
++                        rcAll = h3_ane_eval_slot(g_ane_runner.kern, (int)(s & 1u) + 2 * (int)p);
++                    g_ane_runner.t_done[s] = h3_now_sec();
++                    busy += g_ane_runner.t_done[s] - te;
++                    g_ane_runner.evAne.signaledValue = g_ane_runner.baseAne + s + 1u;   // also after a failure: the GPU waits for this
++                }
++                g_ane_runner.ms_busy = busy * 1e3;
++                g_ane_runner.rc = rcAll;
++            }
+         } else if (g_ane_runner.mode == 1) {
+             g_ane_runner.rc = h3_ane_run_attn_heads(g_ane_runner.kern,
+                                                     g_ane_runner.Q_hm, g_ane_runner.K_hm, g_ane_runner.V_hm,
+@@ -276,6 +308,18 @@
+     ane_runner_kick();
+ }
+ 
++static void ane_runner_launch_batch(H3AneKernel *kern, uint32_t passes, uint32_t count,
++                                    id<MTLSharedEvent> evGpu, uint64_t baseGpu, id<MTLSharedEvent> evAne, uint64_t baseAne) {
++    ane_runner_ensure_init();
++    g_ane_runner.mode    = 3;
++    g_ane_runner.kern    = kern;
++    g_ane_runner.passes  = passes ? passes : 1u;
++    g_ane_runner.count   = count;
++    g_ane_runner.evGpu   = evGpu;   g_ane_runner.baseGpu = baseGpu;
++    g_ane_runner.evAne   = evAne;   g_ane_runner.baseAne = baseAne;
++    ane_runner_kick();
++}
++
+ static void ane_runner_launch_attn(H3AneKernel *kern,
+                                    const __fp16 *Q_hm, const __fp16 *K_hm, const __fp16 *V_hm,
+                                    __fp16 *O_out, uint32_t validS, uint32_t num_heads,
+@@ -473,6 +517,23 @@
+     int32_t  holoSlabIdx; // 0..27 inside .h3bt block, or -1 for exact FP16!
+ } H3SlabDesc;
+ 
++// H3_OVERLAP=test: fingerprint of the rows [r0, r1) a batch wrote, to compare two ways of computing it bit for bit
++static uint64_t h3_ov_fingerprint(const H3SlabDesc *slabs, uint32_t n, uint32_t nSlab, uint32_t r0, uint32_t r1) {
++    uint64_t h[4] = { 0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull };
++    for (uint32_t s = 0; s < n; ++s) {
++        const __fp16 *c = (const __fp16 *)slabs[s].outC.contents + slabs[s].colOut;
++        for (uint32_t r = r0; r < r1; ++r) {
++            const uint64_t *w = (const uint64_t *)(c + (size_t)r * slabs[s].ldC);
++            for (uint32_t i = 0; i + 4u <= nSlab / 4u; i += 4u)
++                for (uint32_t j = 0; j < 4u; ++j) {
++                    const uint64_t x = h[j] ^ w[i + j];
++                    h[j] = ((x << 29) | (x >> 35)) * 0x9FB21C651E98DF25ull;
++                }
++        }
++    }
++    return h[0] ^ (h[1] * 3u) ^ (h[2] * 5u) ^ (h[3] * 7u);
++}
++
+ @implementation H3BlockEngine {
+     id<MTLDevice>       _dev;
+     id<MTLCommandQueue> _queue;
+@@ -533,8 +594,8 @@
+     id<MTLBuffer> _bufEarScores;
+     id<MTLBuffer> _bufTopKIdx;
+ 
+-    id<MTLBuffer> _bufSlabGpu[2];
+-    id<MTLBuffer> _bufSlabAmx[2];
++    id<MTLBuffer> _bufSlabGpu[3];   // [2] only with H3_OVERLAP
++    id<MTLBuffer> _bufSlabAmx[3];
+ 
+     id<MTLBuffer> _bufGateSlab;
+     id<MTLBuffer> _bufUpSlab;
+@@ -597,6 +658,18 @@
+ 
+     // Dynamic online load-balancers across GPU / Dual-AMX / ANE (self-adapts under thermal shifts!)
+     float    _linGpuFrac;          // Fraction of non-ANE tokens assigned to GPU on FP16 slabs (starts 0.44)
++    // H3_OVERLAP: 1 = slabs overlap (no processor waits for the other two after every slab), 2 = own GPU/AMX split for each
++    // matrix shape, 3 = both, "test" = first step: check that overlapping gives the same bits, later steps: time all four. Unset = off.
++    uint32_t _ovMode, _ovWays, _ovBlk;         // _ovWays: this block. bit 0 overlap, bit 1 own split, bit 2 check
++    uint32_t _ovStep, _ovBatches, _ovDiff, _ovSelfDiff;
++    float    _ovFrac[3];                       // GPU share for K=5376, 7168, 3584
++    id<MTLSharedEvent> _evGpu, _evAne;
++    uint64_t _ovGpuBase, _ovAneBase;
++    // H3_PROCESSORS=test: blocks take turns with GPU only, GPU+AMX, GPU+ANE and all three, each with and without overlap.
++    // _prSet: this block. bit 0 = AMX allowed, bit 1 = ANE allowed; 3 = the normal engine. Every combination keeps its own shares.
++    BOOL     _prTest, _prInside;
++    uint32_t _prSet, _prCell;
++    struct { float lin, fr[3]; uint32_t g, gs, n, ns; } _prShare[8];
+     float    _linGpuFracHolo;      // Fraction of non-ANE tokens assigned to GPU on deep HOLO-BIT HBPG-4/BT-4 (starts 0.62)
+     float    _linGpuFracBt1;       // Fraction of non-ANE tokens assigned to GPU on early HOLO-BIT BT-1 (starts 0.72)
+     uint32_t _attnGpuHeads;        // Heads assigned to GPU during Co-Exec Dense FlashAttn (starts 17/56)
+@@ -639,6 +712,15 @@
+ 
+     _dev = device;
+     _queue = [device newCommandQueue];
++    const char *envOv = getenv("H3_OVERLAP");
++    _ovMode = envOv ? (strcmp(envOv, "test") == 0 ? 4u : ((uint32_t)atoi(envOv) & 3u)) : 0u;
++    for (int i = 0; i < 3; ++i) _ovFrac[i] = 0.44f;
++    const char *envPr = getenv("H3_PROCESSORS");
++    _prSet = 3u;
++    _prTest = (envPr && strcmp(envPr, "test") == 0 && !enableHoloBit);
++    if (_prTest) _ovMode = 1u;
++    if (_ovMode) { _evGpu = [device newSharedEvent]; _evAne = [device newSharedEvent]; }
++    if (!_evGpu || !_evAne) { _ovMode = 0u; _prTest = NO; }
+     _maxSeqLen = maxSeqLen;
+     _holoActive = enableHoloBit;
+     uint32_t rawCubes = (maxSeqLen + 63u) / 64u;
+@@ -714,7 +796,7 @@
+     _bufTopKIdx     = allocShared((size_t)H3_NUM_HEADS * _maxCubes * _maxCubes * 2u);
+ 
+     const size_t maxSlabBytes = (size_t)H3_ATTN_INNER_DIM * 1792u * 2u; // Covers K=7168, nSlab=1792 (25.7 MB)
+-    for (int s = 0; s < 2; ++s) {
++    for (int s = 0; s < ((_ovMode & 5u) ? 3 : 2); ++s) {
+         _bufSlabGpu[s] = allocShared(maxSlabBytes);
+         _bufSlabAmx[s] = allocShared(maxSlabBytes);
+     }
+@@ -779,6 +861,12 @@
+     _attnGpuHeadsSparse   = 22u;
+     _attnAneHeads         = 13u;
+     _attnAneHeadsSparse   = 15u;
++    for (int i = 0; i < 8; ++i) {
++        _prShare[i].lin = _linGpuFrac;
++        for (int k = 0; k < 3; ++k) _prShare[i].fr[k] = _ovFrac[k];
++        _prShare[i].g = _attnGpuHeads;  _prShare[i].gs = _attnGpuHeadsSparse;
++        _prShare[i].n = _attnAneHeads;  _prShare[i].ns = _attnAneHeadsSparse;
++    }
+     _enableAneAttn        = YES;
+     _aneAttn              = NULL;
+     _aneAttnTried         = NO;
+@@ -1029,6 +1117,19 @@
+                       ane:(H3AneSlot *)ane
+                   skipGpu:(BOOL)skipGpu
+ {
++    [self encodeDequantSlab:enc slab:sd kSub:kSub nSlab:nSlab slot:slot aneSlot:slot ane:ane skipGpu:skipGpu];
++}
++
++// slot = which _bufSlabGpu/_bufSlabAmx, aneSlot = which of the two ANE surfaces
++- (void)encodeDequantSlab:(id<MTLComputeCommandEncoder>)enc
++                     slab:(const H3SlabDesc *)sd
++                     kSub:(uint32_t)kSub
++                    nSlab:(uint32_t)nSlab
++                     slot:(int)slot
++                  aneSlot:(int)aneSlot
++                      ane:(H3AneSlot *)ane
++                  skipGpu:(BOOL)skipGpu
++{
+     const H3W4Linear *W = sd->W;
+     const uint32_t totalKt = W->K / 32u;
+     const uint32_t ktOff   = sd->kOff / 32u;
+@@ -1047,7 +1148,7 @@
+             ane ? ane->oc       : 0u,
+             ane ? ane->seq      : 0u
+         };
+-        id<MTLBuffer> aneBuf = ane ? ane->mtlIn[slot] : _bufSlabAmx[slot];
++        id<MTLBuffer> aneBuf = ane ? ane->mtlIn[aneSlot] : _bufSlabAmx[slot];
+         if (isW8) {
+             [enc setComputePipelineState:_psoDequantW8AmxAne];
+             [enc setBuffer:W->w4             offset:wOff  atIndex:0];
+@@ -1075,7 +1176,7 @@
+             [enc setBuffer:W->scales         offset:scOff atIndex:1];
+             [enc setBuffer:_bufSlabGpu[slot] offset:0     atIndex:2];
+             [enc setBuffer:_bufSlabAmx[slot] offset:0     atIndex:3];
+-            [enc setBuffer:ane->mtlIn[slot]  offset:0     atIndex:4];
++            [enc setBuffer:ane->mtlIn[aneSlot] offset:0   atIndex:4];
+             [enc setBytes:&td length:sizeof(td) atIndex:5];
+         } else {
+             [enc setComputePipelineState:_psoDequantTri];
+@@ -1084,7 +1185,7 @@
+             [enc setBuffer:_bufCodebook      offset:0     atIndex:2];
+             [enc setBuffer:_bufSlabGpu[slot] offset:0     atIndex:3];
+             [enc setBuffer:_bufSlabAmx[slot] offset:0     atIndex:4];
+-            [enc setBuffer:ane->mtlIn[slot]  offset:0     atIndex:5];
++            [enc setBuffer:ane->mtlIn[aneSlot] offset:0   atIndex:5];
+             [enc setBytes:&td length:sizeof(td) atIndex:6];
+         }
+     } else {
+@@ -1114,7 +1215,7 @@
+         [enc setBuffer:_bufSlabGpu[slot] offset:0 atIndex:0];
+         [enc setBytes:&wp length:sizeof(wp) atIndex:2];
+         for (uint32_t p = 1; p < ane->passes; ++p) {
+-            [enc setBuffer:ane->mtlIn[2u * p + (uint32_t)slot] offset:0 atIndex:1];
++            [enc setBuffer:ane->mtlIn[2u * p + (uint32_t)aneSlot] offset:0 atIndex:1];
+             [enc dispatchThreads:MTLSizeMake(ane->oc / 4u, kSub, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+         }
+     }
+@@ -1276,6 +1377,213 @@
+ }
+ 
+ // ============================================================================
++// H3_OVERLAP: the same slabs, the same arithmetic, without all three processors meeting after every slab.
++//   GPU  slab s: [multiply s] then, once the ANE has finished s-1, [unpack the ANE's s-1 | unpack weights for s+1]
++//   AMX, ANE  s: start when their own s-1 and the GPU's weights for s are done
++// Weights go round three buffers for GPU and AMX and the usual two surfaces for the ANE. A GPU slab is queued two ahead, right
++// after the AMX has finished the slab whose buffer it will overwrite, so the GPU never waits for the CPU to hand it work.
++// Returns 1 = done, the last ANE output still packed (slot *outLastSlot), 0 = done, -1 = failed (nothing kept).
++// ============================================================================
++- (int)runTriSlabOverlapped:(const H3SlabDesc *)slabs
++                      count:(uint32_t)numSlabs
++                       xRow:(id<MTLBuffer>)bufXRow
++                       xAmx:(const __fp16 *)xAmxPtr
++                          M:(uint32_t)M
++                       mGpu:(uint32_t)mGpu
++                       mAne:(uint32_t)mAne
++                       kSub:(uint32_t)kSub
++                      nSlab:(uint32_t)nSlab
++              alreadyPrimed:(BOOL)alreadyPrimed
++            deferLastUnpack:(BOOL)deferLastUnpack
++                outLastSlot:(int *)outLastSlot
++                   outGpuMs:(double *)outGpuMs
++                   outAmxMs:(double *)outAmxMs
++                       prof:(H3BlockProfile *)prof
++{
++    const uint32_t mAmx = M - mGpu - mAne;
++    H3AneSlot *ane = [self resolveAneSlot:mAne kSub:kSub nSlab:nSlab];
++    const uint32_t effGpu = ane ? mGpu : (mGpu + mAne);
++
++    if (!alreadyPrimed) {
++        id<MTLCommandBuffer> primeCb = [_queue commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [primeCb computeCommandEncoder];
++        [self encodeDequantSlab:enc slab:&slabs[0] kSub:kSub nSlab:nSlab slot:0 ane:ane skipGpu:NO];
++        [enc endEncoding]; [primeCb commit]; [primeCb waitUntilCompleted];
++    }
++
++    // _evGpu reaches gBase + s when the weights for slab s are ready, _evAne reaches aBase + s when the ANE has finished slab s-1.
++    const uint64_t gBase = _ovGpuBase, aBase = _ovAneBase;
++    _ovGpuBase += numSlabs + 1u;
++    _ovAneBase += numSlabs + 1u;
++    id<MTLCommandBuffer> cbMul[H3_OV_MAX] = {}, cbNext[H3_OV_MAX] = {};
++
++    auto submit = [&](uint32_t s) {
++        if (effGpu > 0u) {
++            id<MTLCommandBuffer> cb = [self->_queue commandBuffer];
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            struct GemmDimsHost gd = { effGpu, nSlab, kSub, slabs[s].ldC, 0u };
++            [enc setComputePipelineState:self->_psoGemm64];
++            [enc setBuffer:bufXRow                  offset:0                          atIndex:0];
++            [enc setBuffer:self->_bufSlabGpu[s % 3u] offset:0                         atIndex:1];
++            [enc setBuffer:slabs[s].outC            offset:(size_t)slabs[s].colOut*2u atIndex:2];
++            [enc setBytes:&gd length:sizeof(gd) atIndex:3];
++            [enc dispatchThreadgroups:MTLSizeMake(nSlab / 64u, effGpu / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
++            [enc endEncoding]; [cb commit];
++            cbMul[s] = cb;
++        }
++        const BOOL unpack = (ane && s > 0u), next = (s + 1u < numSlabs);
++        if (unpack || next) {
++            id<MTLCommandBuffer> cb = [self->_queue commandBuffer];
++            if (unpack) [cb encodeWaitForEvent:self->_evAne value:aBase + s];
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            if (unpack) [self encodeUnpackAneY:enc ane:ane slot:(int)((s - 1u) & 1u) slab:&slabs[s - 1u] mGpu:mGpu];
++            if (next)   [self encodeDequantSlab:enc slab:&slabs[s + 1u] kSub:kSub nSlab:nSlab slot:(int)((s + 1u) % 3u)
++                                        aneSlot:(int)((s + 1u) & 1u) ane:ane skipGpu:NO];
++            [enc endEncoding];
++            if (next) [cb encodeSignalEvent:self->_evGpu value:gBase + s + 1u];
++            [cb commit];
++            cbNext[s] = cb;
++        }
++    };
++
++    BOOL ok = YES;
++    double amxMs = 0.0, gpuMs = 0.0, aneMs = 0.0;
++    submit(0u);
++    submit(1u);
++    if (ane) ane_runner_launch_batch(ane->kern, ane->passes, numSlabs, _evGpu, gBase, _evAne, aBase);
++    for (uint32_t s = 0; s < numSlabs; ++s) {
++        if (s > 0u && !h3_event_wait(_evGpu, gBase + s)) { ok = NO; break; }
++        if (mAmx > 0u) {
++            const double ta0 = h3_now_sec();
++            h3_amx_gemm_f16_kchunk(xAmxPtr, (const __fp16 *)_bufSlabAmx[s % 3u].contents,
++                                   (__fp16 *)slabs[s].outC.contents + (size_t)(mGpu + mAne) * slabs[s].ldC + slabs[s].colOut,
++                                   mAmx, nSlab, kSub, slabs[s].ldC, 0, 8);
++            amxMs += (h3_now_sec() - ta0) * 1e3;
++        }
++        if (s + 2u < numSlabs) submit(s + 2u);   // overwrites slab buffer s % 3, which the AMX has just finished with
++    }
++    if (!ok) _evGpu.signaledValue = gBase + numSlabs;   // let the ANE thread go; overlapping is switched off after this
++    if (ane) {
++        if (ane_runner_wait(NULL) != 0) ok = NO;
++        aneMs = g_ane_runner.ms_busy;
++    }
++    for (uint32_t s = 0; s < numSlabs; ++s) {
++        double endMul = 0.0;
++        if (cbMul[s]) {
++            [cbMul[s] waitUntilCompleted];
++            if (cbMul[s].status != MTLCommandBufferStatusCompleted) ok = NO;
++            endMul = cbMul[s].GPUEndTime;
++            gpuMs += (endMul - cbMul[s].GPUStartTime) * 1e3;
++        }
++        if (cbNext[s]) {
++            [cbNext[s] waitUntilCompleted];
++            if (cbNext[s].status != MTLCommandBufferStatusCompleted) ok = NO;
++            // Work only: a command buffer that starts by waiting for the ANE may count that wait as its own time.
++            double t0 = fmax(cbNext[s].GPUStartTime, endMul);
++            const double tAne = (ane && s > 0u) ? g_ane_runner.t_done[s - 1u] : 0.0;
++            if (tAne > t0 && tAne < cbNext[s].GPUEndTime) t0 = tAne;
++            gpuMs += fmax(0.0, cbNext[s].GPUEndTime - t0) * 1e3;
++        }
++    }
++    if (!ok) return -1;
++    if (prof) { prof->ms_lin_amx += amxMs; prof->ms_lin_gpu += gpuMs; prof->ms_lin_ane += aneMs; }
++    if (outAmxMs) *outAmxMs += amxMs;
++    if (outGpuMs) *outGpuMs += gpuMs;
++
++    const int lastSlot = (int)((numSlabs - 1u) & 1u);
++    if (outLastSlot) *outLastSlot = lastSlot;
++    if (!ane) return 0;
++    if (deferLastUnpack) return 1;
++    id<MTLCommandBuffer> ucb = [_queue commandBuffer];
++    id<MTLComputeCommandEncoder> enc = [ucb computeCommandEncoder];
++    [self encodeUnpackAneY:enc ane:ane slot:lastSlot slab:&slabs[numSlabs - 1u] mGpu:mGpu];
++    [enc endEncoding]; [ucb commit]; [ucb waitUntilCompleted];
++    return 0;
++}
++
++// H3_PROCESSORS=test. One block, in the combination whose turn it is; in the first step every tenth block runs once in all four
++// processor sets from the same input instead, to see how far their results are apart. Returns NO when the test is off.
++- (BOOL)prRunBlock:(const H3BlockWeights *)w hiddenStates:(id<MTLBuffer>)bufH adalnModBuf:(id<MTLBuffer>)bufMod adalnIdx:(id<MTLBuffer>)bufIdx
++           ropeCos:(id<MTLBuffer>)bufCos ropeSin:(id<MTLBuffer>)bufSin seqLen:(uint32_t)seqLen validSeqLen:(uint32_t)validSeqLen
++      pinStartCube:(uint32_t)pinStartCube sparseTopK:(uint32_t)sparseTopK useSummaryKV:(BOOL)useSummaryKV applyHadamard:(BOOL)applyHadamard
++               out:(H3BlockProfile *)out
++{
++    if (!_prTest || _prInside || seqLen < 2048u) return NO;
++    static const char *const names[4] = { "gpu", "gpu+amx", "gpu+ane", "all" };
++    const uint32_t blk = _ovBlk++, rows = (validSeqLen > 0u && validSeqLen <= seqLen) ? validSeqLen : seqLen;
++    const size_t n = (size_t)rows * H3_HIDDEN_SIZE, bytes = (size_t)seqLen * H3_HIDDEN_SIZE * sizeof(float);
++    auto one = [&](uint32_t cell) -> H3BlockProfile {
++        self->_prCell = cell; self->_prSet = cell >> 1u;
++        auto &q = self->_prShare[cell];
++        self->_linGpuFrac = q.lin; for (int k = 0; k < 3; ++k) self->_ovFrac[k] = q.fr[k];
++        self->_attnGpuHeads = q.g; self->_attnGpuHeadsSparse = q.gs; self->_attnAneHeads = q.n; self->_attnAneHeadsSparse = q.ns;
++        self->_prInside = YES;
++        const H3BlockProfile r = [self runBlock:w hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx ropeCos:bufCos ropeSin:bufSin seqLen:seqLen
++                                    validSeqLen:validSeqLen pinStartCube:pinStartCube sparseTopK:sparseTopK useSummaryKV:useSummaryKV applyHadamard:applyHadamard];
++        self->_prInside = NO;
++        if (self->_prSet == 2u && r.attn_ane_heads > 0u && r.ms_attn_gpu > 1.0 && r.ms_attn_ane > 1.0) {   // the engine has no tuner for GPU+ANE
++            const double rG = r.attn_gpu_heads / r.ms_attn_gpu, rN = r.attn_ane_heads / r.ms_attn_ane;
++            const int t = (int)lrint(0.5 * r.attn_ane_heads + 0.5 * H3_NUM_HEADS * rN / (rG + rN));
++            const uint32_t h = (uint32_t)MIN(MAX(t, 1), (int)H3_NUM_HEADS - 1);
++            if (sparseTopK == 0u) self->_attnAneHeads = h; else self->_attnAneHeadsSparse = h;
++        }
++        q.lin = self->_linGpuFrac; for (int k = 0; k < 3; ++k) q.fr[k] = self->_ovFrac[k];
++        q.g = self->_attnGpuHeads; q.gs = self->_attnGpuHeadsSparse; q.n = self->_attnAneHeads; q.ns = self->_attnAneHeadsSparse;
++        return r;
++    };
++    if (_ovStep == 0u && blk % 10u == 0u && seqLen <= 12288u) {
++        float *in = (float *)malloc(bytes), *ref = (float *)malloc(bytes);
++        if (in && ref) {
++            float *h = (float *)bufH.contents;
++            memcpy(in, h, bytes);
++            for (uint32_t set = 0; set < 4u; ++set) {
++                if (set) memcpy(h, in, bytes);
++                *out = one(set << 1u);
++                if (set == 0u) { memcpy(ref, h, bytes); continue; }
++                double d = 0.0, u = 0.0;
++                for (size_t i = 0; i < n; ++i) {
++                    const double e = (double)h[i] - ref[i], a = (double)ref[i] - in[i];
++                    d += e * e; u += a * a;
++                }
++                printf("PRC same blk=%u set=%s rel=%.3e rows=%u/%u/%u\n", blk, names[set], sqrt(d / (u + 1e-300)), out->lin_m_gpu, out->lin_m_ane, out->lin_m_amx);
++            }
++            free(in); free(ref);
++            return YES;
++        }
++        free(in); free(ref);
++    }
++    // eight combinations in a fresh random order for every eight blocks, so none always follows the same one
++    uint32_t order[8], r = (_ovStep * 64u + blk / 8u + 1u) * 2654435761u;
++    for (uint32_t i = 0; i < 8u; ++i) order[i] = i;
++    for (uint32_t i = 7u; i > 0u; --i) {
++        r = r * 1664525u + 1013904223u;
++        const uint32_t j = (r >> 16) % (i + 1u), t = order[i]; order[i] = order[j]; order[j] = t;
++    }
++    const uint32_t cell = order[blk % 8u];
++    *out = one(cell);
++    printf("PRC block step=%u blk=%u set=%s overlap=%u S=%u sparse=%u rows=%u/%u/%u heads=%u/%u total=%.2f qkv=%.2f out=%.2f ffn=%.2f attn=%.2f lin=%.2f/%.2f/%.2f att=%.2f/%.2f/%.2f\n",
++           _ovStep, blk, names[cell >> 1u], cell & 1u, seqLen, sparseTopK, out->lin_m_gpu, out->lin_m_ane, out->lin_m_amx, out->attn_gpu_heads, out->attn_ane_heads,
++           out->ms_total, out->ms_qkv, out->ms_out_proj, out->ms_ffn_swiglu, out->ms_attn, out->ms_lin_gpu, out->ms_lin_ane, out->ms_lin_amx,
++           out->ms_attn_gpu, out->ms_attn_ane, out->ms_attn_amx);
++    return YES;
++}
++
++- (void)setOverlapStep:(uint32_t)step { _ovStep = step; _ovBlk = 0u; }
++
++// What this block does, see _ovWays. Short sequences keep the original path: there the ANE is out and slabs are tiny.
++- (uint32_t)ovBeginBlock:(uint32_t)seqLen {
++    if (_ovMode == 0u || seqLen < 2048u) return (_ovWays = 0u);
++    if (_prTest) return (_ovWays = _prCell & 1u);
++    const uint32_t b = _ovBlk++;
++    return (_ovWays = (_ovMode != 4u) ? _ovMode : (_ovStep == 0u) ? 4u : ((b + _ovStep) & 3u));
++}
++
++- (void)overlapReport {
++    if (_ovMode != 4u || _ovStep != 0u) return;
++    printf("OVL check batches=%u differ=%u self_differ=%u\n", _ovBatches, _ovDiff, _ovSelfDiff);
++}
++
++// ============================================================================
+ // True Double-Buffered Async Tri-Silicon Continuous Slab-Batch Executor!
+ //   - Fuses GPU GEMM(cur) + ANE UnpackY(prev, slot^1) + Tri-Dequant(next, slot^1)
+ //     into ONE Metal command buffer per slab while AMX + ANE run slab `cur`!
+@@ -1302,6 +1610,48 @@
+               outAmxMs:(double *)outAmxMs
+                    prof:(H3BlockProfile *)prof
+ {
++    if ((_ovWays & 5u) && !holo && !packAneX && numSlabs >= 2u && numSlabs <= H3_OV_MAX && slabs[0].accumulate == 0u) {
++        const uint32_t ways = _ovWays;
++        _ovWays = 0u;   // calls below take the original path
++        int r = 0;
++        if (ways & 4u) {
++            const uint32_t edge[4] = { 0u, mGpu, mGpu + mAne, M };
++            uint64_t was[3], now[3];
++            for (int again = 0; again < (_ovBlk == 1u ? 2 : 1); ++again) {   // first block: does the original repeat itself?
++                [self runTriSlabBatch:slabs count:numSlabs xRow:bufXRow xAmx:xAmxPtr M:M mGpu:mGpu mAne:mAne kSub:kSub nSlab:nSlab
++                             packAneX:NO alreadyPrimed:(alreadyPrimed && again == 0) deferLastUnpack:NO holo:NULL holoRank:0u
++                          outLastSlot:outLastSlot outGpuMs:(again ? NULL : outGpuMs) outAmxMs:(again ? NULL : outAmxMs) prof:(again ? NULL : prof)];
++                for (int i = 0; i < 3; ++i) {
++                    now[i] = h3_ov_fingerprint(slabs, numSlabs, nSlab, edge[i], edge[i + 1]);
++                    if (again && now[i] != was[i]) _ovSelfDiff++;
++                    was[i] = now[i];
++                }
++            }
++            for (uint32_t s = 0; s < numSlabs; ++s)   // so that a slab the new path forgot cannot pass
++                for (uint32_t row = 0; row < M; ++row)
++                    memset((__fp16 *)slabs[s].outC.contents + (size_t)row * slabs[s].ldC + slabs[s].colOut, 0x7f, nSlab * 2u);
++            r = [self runTriSlabOverlapped:slabs count:numSlabs xRow:bufXRow xAmx:xAmxPtr M:M mGpu:mGpu mAne:mAne kSub:kSub nSlab:nSlab
++                             alreadyPrimed:NO deferLastUnpack:NO outLastSlot:outLastSlot outGpuMs:NULL outAmxMs:NULL prof:NULL];
++            _ovBatches++;
++            for (int i = 0; i < 3 && r >= 0; ++i)
++                if (h3_ov_fingerprint(slabs, numSlabs, nSlab, edge[i], edge[i + 1]) != was[i]) {
++                    _ovDiff++;
++                    printf("OVL differs: block %u, K=%u, %u slabs, rows of the %s\n", _ovBlk - 1u, kSub, numSlabs, i == 0 ? "GPU" : (i == 1 ? "ANE" : "AMX"));
++                }
++        } else {
++            r = [self runTriSlabOverlapped:slabs count:numSlabs xRow:bufXRow xAmx:xAmxPtr M:M mGpu:mGpu mAne:mAne kSub:kSub nSlab:nSlab
++                             alreadyPrimed:alreadyPrimed deferLastUnpack:deferLastUnpack outLastSlot:outLastSlot outGpuMs:outGpuMs outAmxMs:outAmxMs prof:prof];
++        }
++        if (r < 0) {
++            printf("OVL failed: overlapping is off from here on, this batch is computed again the original way\n");
++            _ovMode = 0u;
++            return [self runTriSlabBatch:slabs count:numSlabs xRow:bufXRow xAmx:xAmxPtr M:M mGpu:mGpu mAne:mAne kSub:kSub nSlab:nSlab
++                                packAneX:YES alreadyPrimed:NO deferLastUnpack:deferLastUnpack holo:NULL holoRank:0u
++                             outLastSlot:outLastSlot outGpuMs:outGpuMs outAmxMs:outAmxMs prof:prof];
++        }
++        _ovWays = ways;
++        return r == 1;
++    }
+     const uint32_t mAmx = M - mGpu - mAne;
+     H3AneSlot *ane = [self resolveAneSlot:mAne kSub:kSub nSlab:nSlab];
+     const uint32_t effGpu = ane ? mGpu : (mGpu + mAne);
+@@ -1556,6 +1906,8 @@
+              applyHadamard:(BOOL)applyHadamard
+ {
+     H3BlockProfile prof = {};
++    if ([self prRunBlock:w hiddenStates:bufH adalnModBuf:bufMod6x3 adalnIdx:bufAdalnIdx ropeCos:bufCos ropeSin:bufSin seqLen:seqLen validSeqLen:validSeqLen
++            pinStartCube:pinStartCube sparseTopK:sparseTopK useSummaryKV:useSummaryKV applyHadamard:applyHadamard out:&prof]) return prof;
+     prof.peak_scratch_bytes = _totalScratchBytes;
+     const double t_start = h3_now_sec();
+     const BOOL frozenUse = (_frozenMode == 2 && _frozenKV != nil && _frozenFrom > 0u && validSeqLen > seqLen);
+@@ -1571,11 +1923,17 @@
+     } else if (_aneMaxPasses > 1u) {
+         pickAneFp16 = _aneSeq * h3_ane_passes_for(seqLen, _aneSeq, _aneMaxPasses); // long clips: 2-3 passes
+     }
+-    const BOOL aneHeld = (_aneActive && h3_ane_guard_skip(&_aneGuard));
++    const BOOL aneHeld = !(_prSet & 2u) || (_aneActive && h3_ane_guard_skip(&_aneGuard));
+     if (aneHeld) pickAneFp16 = 0u;
+ 
++    // H3_OVERLAP bit 1: K=5376, 7168 and 3584 each get the GPU/AMX split that was measured for that shape (_ovFrac)
++    const uint32_t ways = [self ovBeginBlock:seqLen];
++    const BOOL ownSplit = (ways & 2u) && !(_holoActive && w->holo.buf != nil && w->holo.mode != H3BT_MODE_NONE);
+     uint32_t mGpu = 0, mAne = 0, mAmx = 0;
+-    [self computeSplits:seqLen aneSeq:pickAneFp16 gpuFrac:_linGpuFrac alignM:64u mGpu:&mGpu mAne:&mAne mAmx:&mAmx];
++    [self computeSplits:seqLen aneSeq:pickAneFp16 gpuFrac:(ownSplit ? _ovFrac[2] : _linGpuFrac) alignM:64u mGpu:&mGpu mAne:&mAne mAmx:&mAmx];
++    uint32_t mGpuOut = mGpu, mAneOut = mAne, mAmxOut = mAmx;   // to_out, K=7168
++    if (ownSplit) [self computeSplits:seqLen aneSeq:pickAneFp16 gpuFrac:_ovFrac[1] alignM:64u mGpu:&mGpuOut mAne:&mAneOut mAmx:&mAmxOut];
++    if (!(_prSet & 1u)) { mGpu += mAmx; mAmx = 0u; mGpuOut += mAmxOut; mAmxOut = 0u; }
+     const uint32_t mRowEnd = mGpu + mAne; // GPU + ANE both read row-major!
+ 
+     // HOLO-BIT K=5376 stages (QKV + Gate/Up = 70% of linear FLOPs) get their own lockstep ANE/GPU/AMX split!
+@@ -1599,9 +1957,12 @@
+     } else if (_aneActive && _aneSeq5376 != _aneSeq) {
+         uint32_t s5 = (_aneSeqMg5376 > 0u && seqLen < (_maxSeqLen * 80u) / 100u) ? _aneSeqMg5376 : _aneSeq5376;
+         if (aneHeld || s5 > (seqLen * 55u) / 100u) s5 = 0u;
+-        [self computeSplits:seqLen aneSeq:s5 gpuFrac:_linGpuFrac alignM:64u
++        [self computeSplits:seqLen aneSeq:s5 gpuFrac:(ownSplit ? _ovFrac[0] : _linGpuFrac) alignM:64u
+                        mGpu:&mGpu5376 mAne:&mAne5376 mAmx:&mAmx5376];
++    } else if (ownSplit) {
++        [self computeSplits:seqLen aneSeq:pickAneFp16 gpuFrac:_ovFrac[0] alignM:64u mGpu:&mGpu5376 mAne:&mAne5376 mAmx:&mAmx5376];
+     }
++    if (!(_prSet & 1u)) { mGpu5376 += mAmx5376; mAmx5376 = 0u; }
+     const BOOL useHolo = (wantHolo && mGpu5376 >= 512u);
+     uint32_t holoRank = 0u;
+     if (useHolo) {
+@@ -1614,6 +1975,7 @@
+ 
+     double ms_gpu_holo = 0.0, ms_amx_holo = 0.0;
+     double ms_gpu_fp16 = 0.0, ms_amx_fp16 = 0.0;
++    double kWall[4] = {}, kGpu[4] = {}, kAmx[4] = {}, kAne[4] = {}, kT = 0.0, kN = 0.0;   // QKV, to_out, gate+up, down
+ 
+     const uint32_t slots = (_modSlots >= 3u) ? _modSlots : H3_MODALITY_NUM;
+     const size_t modStrideBytes = (size_t)slots * H3_HIDDEN_SIZE * sizeof(__fp16);
+@@ -1627,7 +1989,7 @@
+     const uint32_t outNSlab = (_aneActive && _ane7168.oc > 0u) ? _ane7168.oc : 1792u;
+     const uint32_t outNumSlabs = H3_HIDDEN_SIZE / outNSlab;
+     H3AneSlot *ane5376 = [self resolveAneSlot:mAne5376 kSub:H3_HIDDEN_SIZE nSlab:1792u];
+-    H3AneSlot *ane7168 = [self resolveAneSlot:mAne     kSub:H3_ATTN_INNER_DIM nSlab:outNSlab];
++    H3AneSlot *ane7168 = [self resolveAneSlot:mAneOut  kSub:H3_ATTN_INNER_DIM nSlab:outNSlab];
+     H3AneSlot *ane3584 = [self resolveAneSlot:mAne     kSub:3584u nSlab:1792u];
+ 
+     // Pre-build 12 continuous QKV slab descriptors (4 Q + 4 K + 4 V!)
+@@ -1692,10 +2054,11 @@
+                                          packAneX:NO alreadyPrimed:YES deferLastUnpack:!_debugCheckStages
+                                              holo:useHolo ? &w->holo : NULL holoRank:holoRank
+                                       outLastSlot:&qkvLastSlot
+-                                        outGpuMs:useHolo ? &ms_gpu_holo : &ms_gpu_fp16
+-                                        outAmxMs:useHolo ? &ms_amx_holo : &ms_amx_fp16
++                                        outGpuMs:useHolo ? &ms_gpu_holo : &kGpu[0]
++                                        outAmxMs:useHolo ? &ms_amx_holo : &kAmx[0]
+                                              prof:&prof];
+     prof.ms_qkv = (h3_now_sec() - t0) * 1e3;
++    kWall[0] = prof.ms_qkv; kAne[0] = prof.ms_lin_ane;
+     if (_debugCheckStages) {
+         check_f16_stage("to_q", (const __fp16 *)_bufQ.contents, attnSeq, H3_ATTN_INNER_DIM, mGpu5376, mAne5376);
+         check_f16_stage("to_k", (const __fp16 *)_bufK.contents, attnSeq, H3_ATTN_INNER_DIM, mGpu5376, mAne5376);
+@@ -1828,7 +2191,7 @@
+             // Co-Execute Exact Dense FlashAttention-2 across GPU + Direct ANE + Dual-AMX!
+             uint32_t hAne = useAneAttn ? _attnAneHeads : 0u;
+             uint32_t hGpu = (attnSeq >= 1024u) ? _attnGpuHeads : ((attnSeq >= 128u) ? 28u : H3_NUM_HEADS);
+-            if (hGpu + hAne > H3_NUM_HEADS) hGpu = H3_NUM_HEADS - hAne;
++            if (hGpu + hAne > H3_NUM_HEADS || !(_prSet & 1u)) hGpu = H3_NUM_HEADS - hAne;
+             uint32_t hAmx = H3_NUM_HEADS - hGpu - hAne;
+             prof.attn_gpu_heads = hGpu;
+             prof.attn_ane_heads = hAne;
+@@ -1972,7 +2335,7 @@
+             // but a fixed 28 was used, which left the GPU idle about 20% of every sparse block on long clips).
+             uint32_t hGpu = (attnSeq >= 1024u) ? ((useAneSparse || _attnBalance) ? _attnGpuHeadsSparse : 28u)
+                                                : ((attnSeq >= 128u) ? 28u : H3_NUM_HEADS);
+-            if (hGpu + hAne > H3_NUM_HEADS) hGpu = H3_NUM_HEADS - hAne;
++            if (hGpu + hAne > H3_NUM_HEADS || !(_prSet & 1u)) hGpu = H3_NUM_HEADS - hAne;
+             uint32_t hAmx = H3_NUM_HEADS - hGpu - hAne;
+             prof.attn_gpu_heads = hGpu;
+             prof.attn_ane_heads = hAne;
+@@ -2132,33 +2495,35 @@
+     {
+         id<MTLCommandBuffer> pcb = [_queue commandBuffer];
+         id<MTLComputeCommandEncoder> enc = [pcb computeCommandEncoder];
+-        if (mAmx > 0u) {
+-            uint32_t packDims[2] = { mAmx, H3_ATTN_INNER_DIM };
++        if (mAmxOut > 0u) {
++            uint32_t packDims[2] = { mAmxOut, H3_ATTN_INNER_DIM };
+             [enc setComputePipelineState:_psoPackAmx];
+-            [enc setBuffer:_bufQ offset:(size_t)mRowEnd * H3_ATTN_INNER_DIM * 2u atIndex:0];
++            [enc setBuffer:_bufQ offset:(size_t)(mGpuOut + mAneOut) * H3_ATTN_INNER_DIM * 2u atIndex:0];
+             [enc setBuffer:_bufK offset:0 atIndex:1];
+             [enc setBytes:packDims length:sizeof(packDims) atIndex:2];
+-            [enc dispatchThreads:MTLSizeMake(H3_ATTN_INNER_DIM / 4u, mAmx, 1)
++            [enc dispatchThreads:MTLSizeMake(H3_ATTN_INNER_DIM / 4u, mAmxOut, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+         }
+-        [self encodePackAneXDual:enc ane:ane7168 xRow:_bufQ mGpu:mGpu kSub:H3_ATTN_INNER_DIM];
++        [self encodePackAneXDual:enc ane:ane7168 xRow:_bufQ mGpu:mGpuOut kSub:H3_ATTN_INNER_DIM];
+         [self encodeDequantSlab:enc slab:&outSlabs[0] kSub:H3_ATTN_INNER_DIM nSlab:outNSlab slot:0 ane:ane7168 skipGpu:NO];
+         [enc endEncoding];
+         [pcb commit];
+         [pcb waitUntilCompleted];
+     }
+     int outLastSlot = 0;
++    kT = h3_now_sec(); kN = prof.ms_lin_ane;
+     BOOL outPendingUnpack = [self runTriSlabBatch:outSlabs count:outNumSlabs xRow:_bufQ xAmx:(const __fp16 *)_bufK.contents
+-                                                M:seqLen mGpu:mGpu mAne:mAne kSub:H3_ATTN_INNER_DIM nSlab:outNSlab
++                                                M:seqLen mGpu:mGpuOut mAne:mAneOut kSub:H3_ATTN_INNER_DIM nSlab:outNSlab
+                                          packAneX:NO alreadyPrimed:YES deferLastUnpack:!_debugCheckStages
+                                              holo:NULL holoRank:0u
+                                       outLastSlot:&outLastSlot
+-                                        outGpuMs:&ms_gpu_fp16
+-                                        outAmxMs:&ms_amx_fp16
++                                        outGpuMs:&kGpu[1]
++                                        outAmxMs:&kAmx[1]
+                                              prof:&prof];
+     prof.ms_out_proj = (h3_now_sec() - t0) * 1e3;
++    kWall[1] = (h3_now_sec() - kT) * 1e3; kAne[1] = prof.ms_lin_ane - kN;
+     if (_debugCheckStages) {
+-        check_f16_stage("to_out", (const __fp16 *)_bufV.contents, attnSeq, H3_HIDDEN_SIZE, mGpu, mAne);
++        check_f16_stage("to_out", (const __fp16 *)_bufV.contents, attnSeq, H3_HIDDEN_SIZE, mGpuOut, mAneOut);
+     }
+ 
+     // Step 7: Deferred Final to_out Unpack + Gated-Residual1 (*64) + RMSNorm2 + AdaLN2 + Hadamard
+@@ -2173,7 +2538,7 @@
+         id<MTLCommandBuffer> cb = [_queue commandBuffer];
+         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+         if (outPendingUnpack) {
+-            [self encodeUnpackAneY:enc ane:ane7168 slot:outLastSlot slab:&outSlabs[outNumSlabs - 1u] mGpu:mGpu];
++            [self encodeUnpackAneY:enc ane:ane7168 slot:outLastSlot slab:&outSlabs[outNumSlabs - 1u] mGpu:mGpuOut];
+         }
+         [enc setComputePipelineState:_psoDualNorm];
+         [enc setBuffer:bufH         offset:0         atIndex:0];
+@@ -2239,14 +2604,16 @@
+ 
+             // 1. Continuous 4-slab (ff_gate_s, ff_up_s): already primed from Norm2 or prev GatedAdd!
+             int guLastSlot = 0;
++            kT = h3_now_sec(); kN = prof.ms_lin_ane;
+             BOOL guPendingUnpack = [self runTriSlabBatch:guSlabs count:4u xRow:_bufNormRow xAmx:normAmxPtr
+                                                        M:seqLen mGpu:mGpu5376 mAne:mAne5376 kSub:H3_HIDDEN_SIZE nSlab:1792u
+                                                 packAneX:NO alreadyPrimed:YES deferLastUnpack:!_debugCheckStages
+                                                     holo:useHolo ? &w->holo : NULL holoRank:holoRank
+                                              outLastSlot:&guLastSlot
+-                                               outGpuMs:useHolo ? &ms_gpu_holo : &ms_gpu_fp16
+-                                               outAmxMs:useHolo ? &ms_amx_holo : &ms_amx_fp16
++                                               outGpuMs:useHolo ? &ms_gpu_holo : &kGpu[2]
++                                               outAmxMs:useHolo ? &ms_amx_holo : &kAmx[2]
+                                                     prof:&prof];
++            kWall[2] += (h3_now_sec() - kT) * 1e3; kAne[2] += prof.ms_lin_ane - kN;
+ 
+             if (_debugCheckStages) {
+                 char tag[32];
+@@ -2283,15 +2650,17 @@
+ 
+             // 3. Continuous 3-slab ff_down_s (K=3584, N=5376 -> 3x1792, exact FP16, already primed!)
+             int downLastSlot = 0;
++            kT = h3_now_sec(); kN = prof.ms_lin_ane;
+             BOOL downPendingUnpack = [self runTriSlabBatch:downSlabs count:3u xRow:_bufActRowSlab
+                                                       xAmx:(const __fp16 *)_bufActAmxSlab.contents
+                                                          M:seqLen mGpu:mGpu mAne:mAne kSub:FFN_SLAB nSlab:1792u
+                                                   packAneX:NO alreadyPrimed:YES deferLastUnpack:!_debugCheckStages
+                                                       holo:NULL holoRank:0u
+                                                outLastSlot:&downLastSlot
+-                                                 outGpuMs:&ms_gpu_fp16
+-                                                 outAmxMs:&ms_amx_fp16
++                                                 outGpuMs:&kGpu[3]
++                                                 outAmxMs:&kAmx[3]
+                                                       prof:&prof];
++            kWall[3] += (h3_now_sec() - kT) * 1e3; kAne[3] += prof.ms_lin_ane - kN;
+ 
+             if (_debugCheckStages) {
+                 char tag[32];
+@@ -2332,6 +2701,22 @@
+ 
+     if (mAne > 0u) h3_ane_guard_report(&_aneGuard, prof.ms_lin_ane, MAX(prof.ms_lin_gpu, prof.ms_lin_amx));
+ 
++    for (int k = 0; k < 4; ++k) { ms_gpu_fp16 += kGpu[k]; ms_amx_fp16 += kAmx[k]; }
++    if (_ovMode && !useHolo && seqLen >= 2048u) {
++        const double   g[3]  = { kGpu[0] + kGpu[2], kGpu[1], kGpu[3] }, x[3] = { kAmx[0] + kAmx[2], kAmx[1], kAmx[3] };
++        const uint32_t mg[3] = { mGpu5376, mGpuOut, mGpu }, mx[3] = { mAmx5376, mAmxOut, mAmx };
++        for (int k = 0; k < 3; ++k) {
++            if (mg[k] < 64u || mx[k] < 64u || g[k] <= 1.0 || x[k] <= 1.0) continue;
++            const double gt = g[k] / mg[k], xt = x[k] / mx[k];
++            _ovFrac[k] = fminf(0.68f, fmaxf(0.28f, 0.65f * _ovFrac[k] + 0.35f * (float)(xt / (gt + xt))));
++        }
++    }
++    if (_ovMode == 4u && _ovStep > 0u && seqLen >= 2048u)
++        printf("OVL block step=%u blk=%u way=%u rows=%u/%u/%u stage=%.2f,%.2f,%.2f wall=%.2f,%.2f,%.2f,%.2f gpu=%.2f,%.2f,%.2f,%.2f amx=%.2f,%.2f,%.2f,%.2f ane=%.2f,%.2f,%.2f,%.2f frac=%.3f,%.3f,%.3f,%.3f\n",
++               _ovStep, _ovBlk - 1u, ways, mGpu5376, mAne5376, mAmx5376, prof.ms_qkv, prof.ms_out_proj, prof.ms_ffn_swiglu,
++               kWall[0], kWall[1], kWall[2], kWall[3], kGpu[0], kGpu[1], kGpu[2], kGpu[3], kAmx[0], kAmx[1], kAmx[2], kAmx[3],
++               kAne[0], kAne[1], kAne[2], kAne[3], _linGpuFrac, _ovFrac[0], _ovFrac[1], _ovFrac[2]);
++
+     // Online dynamic auto-balancing of GPU vs Dual-AMX linear token split (separate for FP16 vs HOLO-BIT!)
+     if (seqLen >= 2048u && mGpu >= 64u && mAmx >= 64u && ms_gpu_fp16 > 3.0 && ms_amx_fp16 > 3.0) {
+         double gpuPerTok = ms_gpu_fp16 / (double)mGpu;
+--- a/src/h3_runner.mm	2026-12-26 17:55:14.900040820 -0600
++++ c/src/h3_runner.mm	2026-12-26 18:31:25.458033001 -0600
+@@ -1311,6 +1311,7 @@
+                 if (step < 2u)       step_pg = prompt_gain;
+                 else if (step == 2u) step_pg = 0.5f * prompt_gain;
+             }
++            [engine setOverlapStep:step];
+             engine.promptKeyStart  = NV + N_audio + prompt_text_offset;
+             engine.promptKeyEnd    = NV + N_audio + T_text;
+             engine.promptQueryEnd  = NV;
+@@ -1971,6 +1972,7 @@
+             for (size_t i = 0; i < (size_t)N_audio * H3_AUDIO_CHANNELS; ++i)
+                 if (!isfinite(aud_x[i])) step_bad_a++;
+ 
++            [engine overlapReport];
+             double step_sec = h3_now_sec() - t_step0;
+             total_sec += step_sec;
+             double rss = current_phys_footprint_gib();

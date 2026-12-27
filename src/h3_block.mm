@@ -128,10 +128,33 @@ struct AneBridgeParamsHost {
 
 typedef struct {
     H3AneKernel  *kern;
-    id<MTLBuffer> mtlIn[2];
-    id<MTLBuffer> mtlOut[2];
+    id<MTLBuffer> mtlIn[2 * H3_ANE_MAX_PASSES];   // pass p uses pair (2p, 2p+1)
+    id<MTLBuffer> mtlOut[2 * H3_ANE_MAX_PASSES];
     uint32_t      ic_chunk, k_chunks, oc, seq;
+    uint32_t      passes;      // passes in use for the current block (rows = passes * seq)
+    uint32_t      max_passes;  // ping-pong pairs that exist (1 = original behaviour)
 } H3AneSlot;
+
+// How many S=4096 ANE passes a slab of `rows` tokens should get.
+//   The kernel must stay at S=4096 (S=5120 falls off the M1 SRAM cliff, 6.25 -> 3.33 TFLOPS), so a long
+//   clip needs more passes, not a bigger kernel. Pass p pays off once p ANE passes finish before GPU+AMX
+//   finish the rows they would have with p-1 passes. Measured on W8 704x384 124f (S=11072): ANE 4096 rows
+//   in 37.4 s, GPU+AMX 6976 rows in 38.5 s -> ANE rate / (GPU+AMX rate) = 0.60.
+//   -> 1 pass up to S=17728 (the 5 s clip is unchanged), 2 passes from S=17749, 3 from S=28672.
+static uint32_t h3_ane_passes_for(uint32_t rows, uint32_t seq, uint32_t max_passes) {
+    uint32_t p = 1u;
+    while (p < max_passes &&
+           (uint64_t)(p + 1u) * seq * 100ull <= 60ull * (uint64_t)(rows > p * seq ? rows - p * seq : 0u)) ++p;
+    return p;
+}
+
+static BOOL ane_slot_covers(H3AneSlot *slot, uint32_t rows) {
+    if (!slot->kern || slot->seq == 0u) return NO;
+    for (uint32_t p = 1u; p <= slot->max_passes; ++p) {
+        if (rows == p * slot->seq) { slot->passes = p; return YES; }
+    }
+    return NO;
+}
 
 // Persistent single-thread ANE executor (zero per-slab pthread_create/join!)
 // Supports BOTH linear slab eval (mode=0) AND multi-head exact dense FlashAttention (mode=1)!
@@ -146,6 +169,7 @@ typedef struct {
     int              mode; // 0 = linear eval_slot, 1 = dense attn heads, 2 = sparse SVG-EAR attn heads
     H3AneKernel     *kern;
     int              slot;
+    uint32_t         passes; // mode 0: run slot, slot+2, slot+4 back to back
     // Attention mode arguments
     const __fp16    *Q_hm;
     const __fp16    *K_hm;
@@ -191,7 +215,10 @@ static void *ane_runner_loop(void *arg) {
         my_gen = cur;
         double t0 = h3_now_sec();
         if (g_ane_runner.mode == 0) {
-            g_ane_runner.rc = h3_ane_eval_slot(g_ane_runner.kern, g_ane_runner.slot);
+            int rcAll = 0;
+            for (uint32_t p = 0; p < g_ane_runner.passes && rcAll == 0; ++p)
+                rcAll = h3_ane_eval_slot(g_ane_runner.kern, g_ane_runner.slot + 2 * (int)p);
+            g_ane_runner.rc = rcAll;
         } else if (g_ane_runner.mode == 1) {
             g_ane_runner.rc = h3_ane_run_attn_heads(g_ane_runner.kern,
                                                     g_ane_runner.Q_hm, g_ane_runner.K_hm, g_ane_runner.V_hm,
@@ -240,11 +267,12 @@ static void ane_runner_kick(void) {
     }
 }
 
-static void ane_runner_launch(H3AneKernel *kern, int slot) {
+static void ane_runner_launch(H3AneKernel *kern, int slot, uint32_t passes) {
     ane_runner_ensure_init();
     g_ane_runner.mode = 0;
     g_ane_runner.kern = kern;
     g_ane_runner.slot = slot & 1;
+    g_ane_runner.passes = passes ? passes : 1u;
     ane_runner_kick();
 }
 
@@ -372,14 +400,10 @@ static id<MTLComputePipelineState> load_pso(id<MTLDevice> dev, id<MTLLibrary> li
     return pso;
 }
 
-static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
-                          uint32_t ic_chunk, uint32_t k_chunks, uint32_t oc, uint32_t seq)
+// Wrap ping-pong slots s0 and s0+1 of an ANE kernel as zero-copy Metal buffers.
+static BOOL wrap_ane_slot_pair(id<MTLDevice> dev, H3AneSlot *slot, H3AneKernel *k, int s0)
 {
-    *slot = (H3AneSlot){};
-    H3AneKernel *k = h3_ane_compile_dyn_matmul(ic_chunk, k_chunks, oc, seq);
-    if (!k) return NO;
-
-    for (int s = 0; s < 2; ++s) {
+    for (int s = s0; s < s0 + 2; ++s) {
         IOSurfaceRef ioIn  = (IOSurfaceRef)h3_ane_input_iosurface_slot(k, s);
         IOSurfaceRef ioOut = (IOSurfaceRef)h3_ane_output_iosurface_slot(k, s);
 
@@ -395,12 +419,23 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
 
         id<MTLBuffer> mIn  = [dev newBufferWithBytesNoCopy:inBase  length:inSz  options:MTLResourceStorageModeShared deallocator:nil];
         id<MTLBuffer> mOut = [dev newBufferWithBytesNoCopy:outBase length:outSz options:MTLResourceStorageModeShared deallocator:nil];
-        if (!mIn || !mOut) {
-            h3_ane_destroy(k);
-            return NO;
-        }
+        if (!mIn || !mOut) return NO;
         slot->mtlIn[s]  = mIn;
         slot->mtlOut[s] = mOut;
+    }
+    return YES;
+}
+
+static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
+                          uint32_t ic_chunk, uint32_t k_chunks, uint32_t oc, uint32_t seq)
+{
+    *slot = (H3AneSlot){};
+    H3AneKernel *k = h3_ane_compile_dyn_matmul(ic_chunk, k_chunks, oc, seq);
+    if (!k) return NO;
+    if (!wrap_ane_slot_pair(dev, slot, k, 0)) {
+        h3_ane_destroy(k);
+        *slot = (H3AneSlot){};
+        return NO;
     }
 
     slot->kern     = k;
@@ -408,7 +443,23 @@ static BOOL init_ane_slot(id<MTLDevice> dev, H3AneSlot *slot,
     slot->k_chunks = k_chunks;
     slot->oc       = oc;
     slot->seq      = seq;
+    slot->passes     = 1u;
+    slot->max_passes = 1u;
     return YES;
+}
+
+// Give a slot up to `want` passes. Each new pair is proven with one real eval before it is used, so a
+// machine that refuses the extra surfaces simply keeps the original single pass.
+static uint32_t extend_ane_slot(id<MTLDevice> dev, H3AneSlot *slot, uint32_t want) {
+    while (slot->max_passes < want && slot->max_passes < H3_ANE_MAX_PASSES) {
+        const uint32_t pair = slot->max_passes;
+        if (h3_ane_add_slot_pair(slot->kern, pair) != 0) break;
+        if (!wrap_ane_slot_pair(dev, slot, slot->kern, (int)(2u * pair))) break;
+        if (h3_ane_eval_slot(slot->kern, (int)(2u * pair)) != 0 ||
+            h3_ane_eval_slot(slot->kern, (int)(2u * pair) + 1) != 0) break;
+        slot->max_passes = pair + 1u;
+    }
+    return slot->max_passes;
 }
 
 typedef struct {
@@ -521,6 +572,11 @@ typedef struct {
     uint32_t     _aneSeq;             // FP16 ANE sequence length (to_out, ff_down, and non-holo 5376)
     uint32_t     _aneSeq5376;         // K=5376 ANE sequence length (3456 in deep HOLO-BIT lockstep, 4096 in FP16)
     uint32_t     _aneSeq5376Bt1;      // K=5376 ANE sequence length for ultra-fast BT-1 layers (2560 lockstep -> 20+ TF!)
+    uint32_t     _aneMaxPasses;       // ANE passes per slab available for long clips (1 = original behaviour)
+    BOOL         _aneLongAttn;        // ANE takes sparse-attention heads on long clips too (H3_ANE_LONG_ATTN=0: off)
+    BOOL         _attnBalance;        // use the tuned GPU/AMX head split when the ANE is out (H3_ATTN_BALANCE=0: fixed 28)
+    NSMutableArray *_residentBufs;    // every buffer the engine binds, for the residency set
+    id           _residencySet;       // MTLResidencySet (macOS 15+), nil when off
     H3AneSlot    _ane5376;            // K=5376, OC=1792 (Q, K, V, gate, up)
     H3AneSlot    _ane5376Bt1;         // K=5376, OC=1792 BT-1 lockstep slot (compiled only when enableHoloBit=YES)
     H3AneSlot    _ane7168;            // K=7168, OC=896  (to_out)
@@ -536,6 +592,8 @@ typedef struct {
     H3AneKernel *_aneAttnSparse;      // Lazy-compiled Tri-Silicon G=4 Super-Cube SVG-EAR Sparse FlashAttn-2!
     uint32_t     _aneAttnSparseKeff;
     BOOL         _aneAttnSparseFailed;
+
+    H3AneGuard _aneGuard;              // leaves the ANE out while another program keeps it busy
 
     // Dynamic online load-balancers across GPU / Dual-AMX / ANE (self-adapts under thermal shifts!)
     float    _linGpuFrac;          // Fraction of non-ANE tokens assigned to GPU on FP16 slabs (starts 0.44)
@@ -620,9 +678,13 @@ typedef struct {
     _psoAnePackW    = load_pso(device, library, "h3_ane_pack_w");
     _psoAneUnpackY  = load_pso(device, library, "h3_ane_unpack_y");
 
+    _residentBufs = [NSMutableArray array];
+    NSMutableArray *resident = _residentBufs;
     auto allocShared = ^id<MTLBuffer>(size_t bytes) {
         _totalScratchBytes += bytes;
-        return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (b) [resident addObject:b];
+        return b;
     };
 
     _bufCodebook = allocShared(16u * sizeof(__fp16));
@@ -709,6 +771,7 @@ typedef struct {
         fillOmega(_bufHoloOmega192, 192u, 1337u);
     }
 
+    h3_ane_guard_init(&_aneGuard);
     _linGpuFrac           = 0.44f;
     _linGpuFracHolo       = 0.62f;
     _linGpuFracBt1        = 0.72f;
@@ -729,7 +792,12 @@ typedef struct {
     //   S=5120 drops 2.3x to 3.33 TFLOPS!).
     //   When HOLO-BIT is active on K=5376, size _ane5376 to 3200 (~10 ms lockstep with HOLO-BIT GPU + AMX)
     //   while keeping exact FP16 to_out / ff_down locked at S=4096 peak!
-    _aneActive = NO;
+    _aneActive    = NO;
+    _aneMaxPasses = 1u;
+    const char *envLA = getenv("H3_ANE_LONG_ATTN");
+    _aneLongAttn  = (envLA && atoi(envLA) == 0) ? NO : YES;
+    const char *envBal = getenv("H3_ATTN_BALANCE");
+    _attnBalance  = (envBal && atoi(envBal) == 0) ? NO : YES;
     if (enableAne && maxSeqLen >= 2560u) {
         uint32_t trySeq = 4096u;
         if (maxSeqLen >= 8800u)       trySeq = 4096u;
@@ -769,6 +837,21 @@ typedef struct {
             _aneSeq = trySeq;
             _aneSeq5376 = trySeq5;
             _aneSeq5376Bt1 = trySeq5;
+            // Long clips: more ANE passes per slab. Exact FP16 path only (HOLO-BIT skips the GPU weight copy
+            // that passes 2+ are packed from). H3_ANE_PASSES=1 restores the original single pass.
+            const char *envP = getenv("H3_ANE_PASSES");
+            uint32_t capP = envP ? (uint32_t)atoi(envP) : (uint32_t)H3_ANE_MAX_PASSES;
+            if (capP < 1u) capP = 1u;
+            if (capP > H3_ANE_MAX_PASSES) capP = H3_ANE_MAX_PASSES;
+            const uint32_t wantP = (enableHoloBit || trySeq5 != trySeq) ? 1u : h3_ane_passes_for(maxSeqLen, trySeq, capP);
+            if (wantP > 1u) {
+                uint32_t gotP = extend_ane_slot(device, &_ane5376, wantP);
+                gotP = MIN(gotP, extend_ane_slot(device, &_ane7168, gotP));
+                gotP = MIN(gotP, extend_ane_slot(device, &_ane1792, gotP));
+                _aneMaxPasses = gotP;
+                printf("ANE passes    : %u x %u rows per slab for S=%u%s\n", gotP, trySeq, maxSeqLen,
+                       gotP < wantP ? " (fewer than wanted: extra surfaces refused)" : "");
+            }
             // Dedicated lockstep ANE slot for ultra-fast 1-popcount BT-1 layers (breaks the ANE floor -> 18-24 eff TF!)
             if (enableHoloBit) {
                 uint32_t tryBt1 = (maxSeqLen >= 8800u) ? 2560u : ((maxSeqLen >= 6400u) ? 1920u : ((maxSeqLen >= 4800u) ? 1408u : 1024u));
@@ -873,17 +956,45 @@ typedef struct {
 }
 
 // Helper: resolve matching ANE dynamic slot for (kSub, nSlab)
+// Keep every buffer the engine binds resident for the life of the queue. Without this Metal re-checks and re-wires the
+// buffers of each command buffer; a step has about 2700 of them, and on a 10 s clip they bind about 5 GB.
+- (BOOL)makeResident:(NSArray *)extra {
+    const char *env = getenv("H3_RESIDENT");
+    if (env && atoi(env) == 0) return NO;
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *d = [[MTLResidencySetDescriptor alloc] init];
+        d.initialCapacity = _residentBufs.count + extra.count + 32u;
+        NSError *err = nil;
+        id<MTLResidencySet> set = [_queue.device newResidencySetWithDescriptor:d error:&err];
+        if (!set) return NO;
+        for (id<MTLBuffer> b in _residentBufs) [set addAllocation:b];
+        for (id<MTLBuffer> b in extra)         [set addAllocation:b];
+        H3AneSlot *slots[] = { &_ane5376, &_ane7168, &_ane1792 };
+        for (H3AneSlot *a : slots)
+            for (int j = 0; j < 2 * H3_ANE_MAX_PASSES; ++j) {
+                if (a->mtlIn[j])  [set addAllocation:a->mtlIn[j]];
+                if (a->mtlOut[j]) [set addAllocation:a->mtlOut[j]];
+            }
+        [set commit];
+        [set requestResidency];
+        [_queue addResidencySet:set];
+        _residencySet = set;
+        return YES;
+    }
+    return NO;
+}
+
 - (H3AneSlot *)resolveAneSlot:(uint32_t)mAne kSub:(uint32_t)kSub nSlab:(uint32_t)nSlab {
     if (mAne > 0u && _aneActive) {
         if (kSub == H3_HIDDEN_SIZE) {
-            if (nSlab == _ane5376.oc && mAne == _ane5376.seq)                       return &_ane5376;
+            if (nSlab == _ane5376.oc && ane_slot_covers(&_ane5376, mAne))           return &_ane5376;
             if (_ane5376Bt1.kern && nSlab == _ane5376Bt1.oc && mAne == _ane5376Bt1.seq) return &_ane5376Bt1;
             if (_ane5376Mg.kern  && nSlab == _ane5376Mg.oc  && mAne == _ane5376Mg.seq)  return &_ane5376Mg;
         } else if (kSub == H3_ATTN_INNER_DIM) {
-            if (nSlab == _ane7168.oc && mAne == _ane7168.seq)                       return &_ane7168;
+            if (nSlab == _ane7168.oc && ane_slot_covers(&_ane7168, mAne))           return &_ane7168;
             if (_ane7168Mg.kern  && nSlab == _ane7168Mg.oc  && mAne == _ane7168Mg.seq)  return &_ane7168Mg;
         } else if (kSub == (_ane1792.ic_chunk * _ane1792.k_chunks)) {
-            if (nSlab == _ane1792.oc && mAne == _ane1792.seq)                       return &_ane1792;
+            if (nSlab == _ane1792.oc && ane_slot_covers(&_ane1792, mAne))           return &_ane1792;
             if (_ane1792Mg.kern  && nSlab == _ane1792Mg.oc  && mAne == _ane1792Mg.seq)  return &_ane1792Mg;
         }
     }
@@ -900,11 +1011,13 @@ typedef struct {
     if (!ane) return;
     struct AneBridgeParamsHost bp = { ane->ic_chunk, ane->k_chunks, ane->oc, ane->seq, kSub, 0u };
     [enc setComputePipelineState:_psoAnePackXDual];
-    [enc setBuffer:bufXRow       offset:(size_t)mGpu * kSub * 2u atIndex:0];
-    [enc setBuffer:ane->mtlIn[0] offset:0                        atIndex:1];
-    [enc setBuffer:ane->mtlIn[1] offset:0                        atIndex:2];
     [enc setBytes:&bp length:sizeof(bp) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(ane->seq / 32u, kSub / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    for (uint32_t p = 0; p < MAX(ane->passes, 1u); ++p) {
+        [enc setBuffer:bufXRow                offset:((size_t)mGpu + (size_t)p * ane->seq) * kSub * 2u atIndex:0];
+        [enc setBuffer:ane->mtlIn[2u * p]      offset:0 atIndex:1];
+        [enc setBuffer:ane->mtlIn[2u * p + 1u] offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(ane->seq / 32u, kSub / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    }
 }
 
 // Helper: encode fused Tri-Layout (GPU + AMX + ANE IOSurface), AMX+ANE-Only (HOLO-BIT), or Dual-Layout slab dequant!
@@ -994,6 +1107,17 @@ typedef struct {
         }
     }
     [enc dispatchThreadgroups:MTLSizeMake(nSlab / 32u, numKt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    if (ane && !skipGpu && ane->passes > 1u) {
+        // Passes 2+ need the same weights beside their own rows: copy from the row-major GPU slab just written.
+        struct AneBridgeParamsHost wp = { ane->ic_chunk, ane->k_chunks, ane->oc, ane->seq, nSlab, 0u };
+        [enc setComputePipelineState:_psoAnePackW];
+        [enc setBuffer:_bufSlabGpu[slot] offset:0 atIndex:0];
+        [enc setBytes:&wp length:sizeof(wp) atIndex:2];
+        for (uint32_t p = 1; p < ane->passes; ++p) {
+            [enc setBuffer:ane->mtlIn[2u * p + (uint32_t)slot] offset:0 atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(ane->oc / 4u, kSub, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        }
+    }
     if (skipGpu && _holoActive && _useAmxInt8 && kSub == H3BT_K && nSlab == H3BT_SLAB_N) {
         uint32_t qDims[2] = { nSlab, kSub };
         [enc setComputePipelineState:_psoQuantBAmxI8];
@@ -1143,10 +1267,12 @@ typedef struct {
     if (!ane) return;
     struct AneBridgeParamsHost yp = { ane->ic_chunk, ane->k_chunks, ane->oc, ane->seq, sd->ldC, sd->accumulate };
     [enc setComputePipelineState:_psoAneUnpackY];
-    [enc setBuffer:ane->mtlOut[slot] offset:0 atIndex:0];
-    [enc setBuffer:sd->outC          offset:((size_t)mGpu * sd->ldC + sd->colOut) * 2u atIndex:1];
     [enc setBytes:&yp length:sizeof(yp) atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(ane->oc / 32u, ane->seq / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    for (uint32_t p = 0; p < MAX(ane->passes, 1u); ++p) {
+        [enc setBuffer:ane->mtlOut[2u * p + (uint32_t)slot] offset:0 atIndex:0];
+        [enc setBuffer:sd->outC offset:(((size_t)mGpu + (size_t)p * ane->seq) * sd->ldC + sd->colOut) * 2u atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(ane->oc / 32u, ane->seq / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    }
 }
 
 // ============================================================================
@@ -1312,7 +1438,7 @@ typedef struct {
 
         // 2. Fire Direct ANE on persistent thread for slot `slot`!
         if (ane) {
-            ane_runner_launch(ane->kern, slot);
+            ane_runner_launch(ane->kern, slot, ane->passes);
         }
 
         // 3. Simultaneously fire Dual-AMX:
@@ -1432,7 +1558,9 @@ typedef struct {
     H3BlockProfile prof = {};
     prof.peak_scratch_bytes = _totalScratchBytes;
     const double t_start = h3_now_sec();
-    const uint32_t attnSeq = (validSeqLen > 0u && validSeqLen <= seqLen) ? validSeqLen : seqLen;
+    const BOOL frozenUse = (_frozenMode == 2 && _frozenKV != nil && _frozenFrom > 0u && validSeqLen > seqLen);
+    const uint32_t attnSeq = frozenUse ? validSeqLen : ((validSeqLen > 0u && validSeqLen <= seqLen) ? validSeqLen : seqLen);
+    const uint32_t liveRows = frozenUse ? MIN(seqLen, attnSeq) : attnSeq;   // rows that are computed; keys always span attnSeq
 
     // Pick best ANE sequence slot so ANE NEVER steals >52% of a compressed sequence!
     uint32_t pickAneFp16 = _aneSeq;
@@ -1440,7 +1568,11 @@ typedef struct {
         pickAneFp16 = _aneSeqMg;
     } else if (pickAneFp16 > (seqLen * 55u) / 100u) {
         pickAneFp16 = 0u; // Dual-Silicon GPU+AMX is faster than an oversized ANE slot!
+    } else if (_aneMaxPasses > 1u) {
+        pickAneFp16 = _aneSeq * h3_ane_passes_for(seqLen, _aneSeq, _aneMaxPasses); // long clips: 2-3 passes
     }
+    const BOOL aneHeld = (_aneActive && h3_ane_guard_skip(&_aneGuard));
+    if (aneHeld) pickAneFp16 = 0u;
 
     uint32_t mGpu = 0, mAne = 0, mAmx = 0;
     [self computeSplits:seqLen aneSeq:pickAneFp16 gpuFrac:_linGpuFrac alignM:64u mGpu:&mGpu mAne:&mAne mAmx:&mAmx];
@@ -1461,11 +1593,12 @@ typedef struct {
             else
                 aneSeq5 = 0u;
         }
+        if (aneHeld) aneSeq5 = 0u;
         [self computeSplits:seqLen aneSeq:aneSeq5 gpuFrac:frac5 alignM:align5
                        mGpu:&mGpu5376 mAne:&mAne5376 mAmx:&mAmx5376];
     } else if (_aneActive && _aneSeq5376 != _aneSeq) {
         uint32_t s5 = (_aneSeqMg5376 > 0u && seqLen < (_maxSeqLen * 80u) / 100u) ? _aneSeqMg5376 : _aneSeq5376;
-        if (s5 > (seqLen * 55u) / 100u) s5 = 0u;
+        if (aneHeld || s5 > (seqLen * 55u) / 100u) s5 = 0u;
         [self computeSplits:seqLen aneSeq:s5 gpuFrac:_linGpuFrac alignM:64u
                        mGpu:&mGpu5376 mAne:&mAne5376 mAmx:&mAmx5376];
     }
@@ -1594,7 +1727,25 @@ typedef struct {
         [enc setBuffer:_bufKhm    offset:0 atIndex:8];
         [enc setBuffer:_bufVhm    offset:0 atIndex:9];
         [enc setBytes:&rp length:sizeof(rp) atIndex:10];
-        [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, attnSeq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(H3_NUM_HEADS, liveRows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        if (_frozenMode != 0 && _frozenKV != nil && _frozenFrom > 0u && _frozenFrom < attnSeq && (_frozenMode == 1 || frozenUse)) {
+            [enc endEncoding];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            const size_t nF = attnSeq - _frozenFrom, rowB = 256u, part = (size_t)H3_NUM_HEADS * nF * rowB;
+            for (uint32_t h = 0; h < H3_NUM_HEADS; ++h) {
+                const size_t hm = ((size_t)h * attnSeq + _frozenFrom) * rowB, fz = (size_t)h * nF * rowB;
+                if (_frozenMode == 1) {
+                    [bl copyFromBuffer:_bufKhm sourceOffset:hm toBuffer:_frozenKV destinationOffset:fz        size:nF * rowB];
+                    [bl copyFromBuffer:_bufVhm sourceOffset:hm toBuffer:_frozenKV destinationOffset:part + fz size:nF * rowB];
+                } else {
+                    [bl copyFromBuffer:_frozenKV sourceOffset:fz        toBuffer:_bufKhm destinationOffset:hm size:nF * rowB];
+                    [bl copyFromBuffer:_frozenKV sourceOffset:part + fz toBuffer:_bufVhm destinationOffset:hm size:nF * rowB];
+                }
+            }
+            [bl endEncoding];
+            enc = [cb computeCommandEncoder];
+        }
 
         if (sparseTopK > 0u) {
             [enc setComputePipelineState:_psoCubePool];
@@ -1660,6 +1811,7 @@ typedef struct {
     t0 = h3_now_sec();
     {
         uint32_t pinStartTok = (pinStartCube > 0u && pinStartCube < rawCubes) ? (pinStartCube * 64u) : 0u;
+        h3_amx_set_query_rows(frozenUse ? liveRows : 0u);
         const float invSqrtD = 1.0f / sqrtf((float)H3_HEAD_DIM);
         // Exact power-of-two downscale 2^-6 (1/64) keeps K=7168 to_out 100% overflow-free in FP16
         // on deep real MiniMax-H3 blocks (up to 4.19M!), unscaled cleanly by *64 into FP32 bufH!
@@ -1670,7 +1822,7 @@ typedef struct {
 
         if (sparseTopK == 0u) {
             // Only invoke full-S compiled _aneAttn when attnSeq is near _maxSeqLen (avoid padded ANE waste on compressed sequences!)
-            const BOOL useAneAttn = (_aneAttn != NULL && _enableAneAttn && attnSeq >= 4096u &&
+            const BOOL useAneAttn = (!aneHeld && _aneAttn != NULL && _enableAneAttn && attnSeq >= 4096u &&
                                      attnSeq >= (_maxSeqLen * 3u) / 4u && attnSeq <= _maxSeqLen);
 
             // Co-Execute Exact Dense FlashAttention-2 across GPU + Direct ANE + Dual-AMX!
@@ -1697,7 +1849,7 @@ typedef struct {
                     [enc setBuffer:_bufVhm offset:0 atIndex:2];
                     [enc setBuffer:_bufQ   offset:0 atIndex:3];
                     [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 31u) / 32u, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(hGpu, (liveRows + 31u) / 32u, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     [enc setComputePipelineState:_psoAttnDense];
@@ -1706,7 +1858,7 @@ typedef struct {
                     [enc setBuffer:_bufVhm offset:0 atIndex:2];
                     [enc setBuffer:_bufQ   offset:0 atIndex:3];
                     [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 15u) / 16u, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(hGpu, (liveRows + 15u) / 16u, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
                 [enc endEncoding];
@@ -1794,6 +1946,12 @@ typedef struct {
             const uint32_t pin0 = (pinStartCube > 0u && pinStartCube <= rawCubes) ? pinStartCube : rawCubes;
             uint32_t aneTopK = sparseTopK + 19u;
             if (aneTopK > rawCubes) aneTopK = rawCubes;
+            if (_aneLongAttn && pin0 < 6144u) {
+                // Past ~7 s the +19 spare cubes push K_eff over the 6144 SRAM limit and ANE drops out entirely.
+                // Trade spare cubes for staying in, never below the cube count the caller asked for.
+                const uint32_t capK = (6144u - pin0) / 64u;
+                if (aneTopK > capK && capK >= sparseTopK) aneTopK = capK;
+            }
             uint32_t needKeff = ((aneTopK * 64u + pin0 + 31u) / 32u) * 32u;
 
             BOOL canAneSparse = (useSummaryKV && _aneActive && _enableAneAttn && !_aneAttnSparseFailed &&
@@ -1807,10 +1965,13 @@ typedef struct {
                     _aneAttnSparseFailed = YES;
                 }
             }
-            const BOOL useAneSparse = (canAneSparse && _aneAttnSparse != NULL && needKeff <= _aneAttnSparseKeff);
+            const BOOL useAneSparse = (!aneHeld && canAneSparse && _aneAttnSparse != NULL && needKeff <= _aneAttnSparseKeff);
 
             uint32_t hAne = useAneSparse ? _attnAneHeadsSparse : 0u;
-            uint32_t hGpu = (attnSeq >= 1024u) ? (useAneSparse ? _attnGpuHeadsSparse : 28u) : ((attnSeq >= 128u) ? 28u : H3_NUM_HEADS);
+            // Without the ANE the tuner below still measures GPU and AMX every block; use its answer (it was computed
+            // but a fixed 28 was used, which left the GPU idle about 20% of every sparse block on long clips).
+            uint32_t hGpu = (attnSeq >= 1024u) ? ((useAneSparse || _attnBalance) ? _attnGpuHeadsSparse : 28u)
+                                               : ((attnSeq >= 128u) ? 28u : H3_NUM_HEADS);
             if (hGpu + hAne > H3_NUM_HEADS) hGpu = H3_NUM_HEADS - hAne;
             uint32_t hAmx = H3_NUM_HEADS - hGpu - hAne;
             prof.attn_gpu_heads = hGpu;
@@ -1822,7 +1983,7 @@ typedef struct {
                 _promptKeyStart, _promptKeyEnd, _promptQueryEnd, promptBiasLog2e, 0u
             };
             id<MTLCommandBuffer> gpuCb = nil;
-            const BOOL doGpuPinnedTail = (hAne > 0u && pinStartTok > 0u && pinStartTok < attnSeq);
+            const BOOL doGpuPinnedTail = (hAne > 0u && pinStartTok > 0u && pinStartTok < liveRows);
             if (hGpu > 0u || doGpuPinnedTail) {
                 gpuCb = [_queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [gpuCb computeCommandEncoder];
@@ -1838,7 +1999,7 @@ typedef struct {
                         [enc setBuffer:_bufVSum    offset:0 atIndex:5];
                         [enc setBuffer:_bufQ       offset:0 atIndex:6];
                         [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 31u) / 32u, 1)
+                        [enc dispatchThreadgroups:MTLSizeMake(hGpu, (liveRows + 31u) / 32u, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         [enc setComputePipelineState:_psoAttnSparse];
@@ -1850,7 +2011,7 @@ typedef struct {
                         [enc setBuffer:_bufVSum    offset:0 atIndex:5];
                         [enc setBuffer:_bufQ       offset:0 atIndex:6];
                         [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(hGpu, (attnSeq + 15u) / 16u, 1)
+                        [enc dispatchThreadgroups:MTLSizeMake(hGpu, (liveRows + 15u) / 16u, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     }
                 }
@@ -1867,7 +2028,7 @@ typedef struct {
                     [enc setBuffer:_bufVhm offset:0 atIndex:2];
                     [enc setBuffer:_bufQ   offset:0 atIndex:3];
                     [enc setBytes:&fpTail length:sizeof(fpTail) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(hAne, (attnSeq - pinStartTok + 15u) / 16u, 1)
+                    [enc dispatchThreadgroups:MTLSizeMake(hAne, (liveRows - pinStartTok + 15u) / 16u, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
                 [enc endEncoding];
@@ -1956,6 +2117,7 @@ typedef struct {
             }
         }
     }
+    h3_amx_set_query_rows(0u);
     prof.ms_attn = (h3_now_sec() - t0) * 1e3;
     if (_debugCheckStages) {
         check_f16_stage("attn_out", (const __fp16 *)_bufQ.contents, attnSeq, H3_ATTN_INNER_DIM, mGpu, mAne);
@@ -2168,6 +2330,8 @@ typedef struct {
     prof.ms_ffn_swiglu = (h3_now_sec() - t0) * 1e3;
     prof.ms_total      = (h3_now_sec() - t_start) * 1e3;
 
+    if (mAne > 0u) h3_ane_guard_report(&_aneGuard, prof.ms_lin_ane, MAX(prof.ms_lin_gpu, prof.ms_lin_amx));
+
     // Online dynamic auto-balancing of GPU vs Dual-AMX linear token split (separate for FP16 vs HOLO-BIT!)
     if (seqLen >= 2048u && mGpu >= 64u && mAmx >= 64u && ms_gpu_fp16 > 3.0 && ms_amx_fp16 > 3.0) {
         double gpuPerTok = ms_gpu_fp16 / (double)mGpu;
@@ -2197,5 +2361,8 @@ typedef struct {
 
     return prof;
 }
+
+
+- (uint32_t)aneHeldBlocks { return _aneGuard.held; }
 
 @end

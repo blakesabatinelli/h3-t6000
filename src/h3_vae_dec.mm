@@ -804,6 +804,8 @@ int main(int argc, const char **argv) {
             [enc dispatchThreadgroups:MTLSizeMake(VAE_DIM / 32u, aneSeq / 32u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         };
 
+        H3AneGuard aneGuard;
+        h3_ane_guard_init(&aneGuard);
         float linGpuFrac = 0.44f;
         float attnGpuFrac = 0.44f;
         float attnAneFrac = aneAttnKern ? 0.26f : 0.0f;
@@ -1007,6 +1009,8 @@ int main(int argc, const char **argv) {
 
                 // Compute dynamic Tri-Silicon splits for M_pad
                 BOOL useAne = (aneKern != NULL && M_pad >= aneSeq + 512u);
+                const BOOL aneHeld = (aneKern != NULL && h3_ane_guard_skip(&aneGuard));
+                if (aneHeld) useAne = NO;
                 uint32_t mAne = useAne ? aneSeq : 0u;
                 uint32_t rem  = M_pad - mAne;
                 uint32_t mGpu = ((uint32_t)(rem * linGpuFrac) / 64u) * 64u;
@@ -1015,7 +1019,7 @@ int main(int argc, const char **argv) {
                 uint32_t mAmx = M_pad - mGpu - mAne;
                 uint32_t mRowEnd = mGpu + mAne;
 
-                double g0 = sum_lin_g, a0 = sum_lin_a;
+                double g0 = sum_lin_g, a0 = sum_lin_a, n0 = sum_lin_n;
 
                 VaeSlabJob qkvSlabs[3] = {
                     { BL.off_to_q_w, VAE_DIM, 0u, bufQ },
@@ -1092,6 +1096,7 @@ int main(int argc, const char **argv) {
                     const uint32_t totalTasks = B_cur * VAE_HEADS;
                     uint32_t aneTasks = (aneAttnKern != NULL && totalTasks >= 16u)
                                       ? (uint32_t)lrint((double)totalTasks * (double)attnAneFrac) : 0u;
+                    if (aneHeld) aneTasks = 0u;
                     uint32_t gpuTasks = (uint32_t)lrint((double)totalTasks * (double)attnGpuFrac);
                     if (gpuTasks < 1u) gpuTasks = 1u;
                     if (gpuTasks + aneTasks >= totalTasks) {
@@ -1366,6 +1371,7 @@ int main(int argc, const char **argv) {
 
                 // Online GPU vs AMX load-balance update
                 double dg = sum_lin_g - g0, da = sum_lin_a - a0;
+                if (useAne) h3_ane_guard_report(&aneGuard, sum_lin_n - n0, MAX(dg, da));
                 if (mGpu >= 64u && mAmx >= 64u && dg > 2.0 && da > 2.0) {
                     double rG = (double)mGpu / dg, rA = (double)mAmx / da;
                     float ideal = (float)(rG / (rG + rA));
@@ -1611,6 +1617,7 @@ int main(int argc, const char **argv) {
             if (of != stdout) fclose(of);
             (void)sub_frames;
             double dt = h3_now_sec() - t_all0;
+            if (aneGuard.held) fprintf(stderr, "[h3_vae_dec] another program was using the Neural Engine: left out of %u of its blocks\n", aneGuard.held);
             fprintf(stderr, "[h3_vae_dec] Decoded %u frames (%ux%u) in %.2f s (%.1f FPS) | Lin(G=%.1f/A=%.1f/N=%.1f s) Attn=%.1f s | Peak RSS=%.2f GiB\n",
                     final_F, W_px, H_px, dt, (double)final_F / dt,
                     sum_lin_g * 1e-3, sum_lin_a * 1e-3, sum_lin_n * 1e-3, sum_attn_ms * 1e-3, current_phys_footprint_gib());

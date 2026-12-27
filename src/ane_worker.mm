@@ -15,9 +15,9 @@
 
 struct H3AneKernel {
     id           model;       // _ANEInMemoryModel
-    id           request[2];  // Ping-pong _ANERequest slots (0 and 1)
-    IOSurfaceRef ioIn[2];
-    IOSurfaceRef ioOut[2];
+    id           request[2 * H3_ANE_MAX_PASSES];  // Ping-pong _ANERequest slots (0 and 1; pair p = 2p, 2p+1)
+    IOSurfaceRef ioIn[2 * H3_ANE_MAX_PASSES];
+    IOSurfaceRef ioOut[2 * H3_ANE_MAX_PASSES];
     NSString    *tmpDir;
     uint32_t     ic_chunk;
     uint32_t     k_chunks;
@@ -238,13 +238,53 @@ void h3_ane_load_inputs(H3AneKernel *k, const __fp16 *X, uint32_t ldX,
     h3_ane_load_w_only(k, W, ldW);
 }
 
+// Slots 0/1 behave exactly as before; 2..5 are valid only once their pair has been added.
+static inline int ane_slot_index(const H3AneKernel *k, int slot) {
+    return (slot >= 2 && slot < 2 * H3_ANE_MAX_PASSES && k->ioIn[slot]) ? slot : (slot & 1);
+}
+
+int h3_ane_add_slot_pair(H3AneKernel *k, uint32_t pair) {
+    if (!k || pair == 0u || pair >= H3_ANE_MAX_PASSES || !k->in_bytes || !k->out_bytes) return -1;
+    if (k->ioIn[2u * pair]) return 0; // already there
+    IOSurfaceRef nIn[2] = { NULL, NULL }, nOut[2] = { NULL, NULL };
+    id nReq[2] = { nil, nil };
+    int ok = 1;
+    for (int j = 0; j < 2 && ok; ++j) {
+        nIn[j]  = create_1d_surface(k->in_bytes);
+        nOut[j] = create_1d_surface(k->out_bytes);
+        if (!nIn[j] || !nOut[j]) { ok = 0; break; }
+        id wIn  = ((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(g_ANEIO, @selector(objectWithIOSurface:), nIn[j]);
+        id wOut = ((id (*)(Class, SEL, IOSurfaceRef))objc_msgSend)(g_ANEIO, @selector(objectWithIOSurface:), nOut[j]);
+        if (!wIn || !wOut) { ok = 0; break; }
+        nReq[j] = ((id (*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+            g_ANEReq,
+            @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+            @[wIn], @[@0], @[wOut], @[@0], nil, nil, @0);
+        if (!nReq[j]) ok = 0;
+    }
+    if (!ok) {
+        for (int j = 0; j < 2; ++j) {
+            if (nIn[j])  CFRelease(nIn[j]);
+            if (nOut[j]) CFRelease(nOut[j]);
+        }
+        return -1;
+    }
+    for (int j = 0; j < 2; ++j) {
+        k->ioIn[2u * pair + j]    = nIn[j];
+        k->ioOut[2u * pair + j]   = nOut[j];
+        k->request[2u * pair + j] = nReq[j];
+    }
+    return 0;
+}
+
 int h3_ane_eval_slot(H3AneKernel *k, int slot) {
+    slot = ane_slot_index(k, slot);
     NSError *err = nil;
     BOOL ok = ((BOOL (*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(
         k->model, @selector(evaluateWithQoS:options:request:error:),
-        21u, @{}, k->request[slot & 1], &err);
+        21u, @{}, k->request[slot], &err);
     if (!ok) {
-        fprintf(stderr, "[ane_worker] eval(slot=%d) failed: %s\n", slot & 1, err ? [[err localizedDescription] UTF8String] : "unknown");
+        fprintf(stderr, "[ane_worker] eval(slot=%d) failed: %s\n", slot, err ? [[err localizedDescription] UTF8String] : "unknown");
         return -1;
     }
     return 0;
@@ -357,8 +397,8 @@ void h3_ane_read_output(H3AneKernel *k, __fp16 *Y, uint32_t ldY, int accumulate)
     IOSurfaceUnlock(k->ioOut[0], kIOSurfaceLockReadOnly, NULL);
 }
 
-void *h3_ane_input_iosurface_slot(H3AneKernel *k, int slot)  { return (void *)k->ioIn[slot & 1]; }
-void *h3_ane_output_iosurface_slot(H3AneKernel *k, int slot) { return (void *)k->ioOut[slot & 1]; }
+void *h3_ane_input_iosurface_slot(H3AneKernel *k, int slot)  { return (void *)k->ioIn[ane_slot_index(k, slot)]; }
+void *h3_ane_output_iosurface_slot(H3AneKernel *k, int slot) { return (void *)k->ioOut[ane_slot_index(k, slot)]; }
 void *h3_ane_input_iosurface(H3AneKernel *k)  { return (void *)k->ioIn[0]; }
 void *h3_ane_output_iosurface(H3AneKernel *k) { return (void *)k->ioOut[0]; }
 
@@ -1222,7 +1262,7 @@ void h3_ane_destroy(H3AneKernel *k) {
     NSError *err = nil;
     ((BOOL (*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
         k->model, @selector(unloadWithQoS:error:), 21u, &err);
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < 2 * H3_ANE_MAX_PASSES; ++s) {
         if (k->ioIn[s])  CFRelease(k->ioIn[s]);
         if (k->ioOut[s]) CFRelease(k->ioOut[s]);
         k->request[s] = nil;

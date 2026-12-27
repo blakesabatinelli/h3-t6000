@@ -33,6 +33,11 @@ typedef struct {
     uint32_t num_keyframes;       // 0, 1 or 2
     uint32_t num_keyframe_rows;   // num_keyframes * H_patch * W_patch
     uint32_t keyframe_row_start;  // num_video + num_audio + num_text
+
+    // Reference images (ref2va). Their rows follow the keyframe rows and are counted in num_keyframe_rows, so every
+    // consumer treats them the same way: fed on every step at t = keyframe level, never denoised, always attended.
+    uint32_t num_refs;            // 0..H3_MAX_REFS
+    uint32_t num_ref_rows;        // sum of ref_h[i] * ref_w[i]
 } H3PackedLayout;
 
 // Dual-schedule sigma table (video_shift=12.0 or 6.0, audio_shift=3.0)
@@ -92,6 +97,16 @@ void h3_layout_build_kf_ex(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, 
                            uint32_t num_audio, uint32_t num_text, int coarse_2x2,
                            uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag,
                            int riflex);
+
+// Same layout with reference images (MiniMax-H3 `ref2va`): [video | audio | text | keyframes | references | pad].
+//   ref_h / ref_w : patch grid of each reference (pixels / 32); every reference keeps its own size and aspect.
+//   Each reference takes one integer slot of the rotary clock, starting where the text rows end, in the order given.
+//   The generated video, the generated audio and the keyframe anchors all start after the last reference.
+#define H3_MAX_REFS 9u
+void h3_layout_build_refs(H3PackedLayout *L, uint32_t T_lat, uint32_t H_patch, uint32_t W_patch,
+                          uint32_t num_audio, uint32_t num_text, int coarse_2x2,
+                          uint32_t num_keyframes, const uint8_t *anchor_is_last, uint8_t keyframe_tag,
+                          int riflex, uint32_t num_refs, const uint32_t *ref_h, const uint32_t *ref_w);
 void h3_layout_free(H3PackedLayout *L);
 
 // Pack keyframe conditioning latents into transformer rows, noised to the keyframe level:
@@ -104,6 +119,24 @@ void h3_keyframe_pack_rows(const float *latents, const float *noise, float t_kf,
 // Nyquist Spectral Pyramid: 2x2 spatial downsample (Step 1) and bilinear x0 lift + flow re-noise (Step 2->3)
 void h3_pyramid_downsample_2x2(const float *x_full, float *x_coarse,
                                uint32_t T, uint32_t H, uint32_t W, uint32_t C);
+// Small-grid steps. Early in the schedule only the lowest spatial frequencies of the picture stand above the noise, so the
+// state is projected on a smaller grid, the model runs there, and its answer is put back into those frequencies.
+//   shrink: x_small = scale * IDCT(lowest Hs x Ws coefficients of x_full).  grow: x_full = gain * the same coefficients, 0 elsewhere,
+//   with a raised-cosine roll-off over the last `taper` of the band. All sizes in patches (2x2 latents); any ratio works.
+void h3_spectral_shrink(const float *x_full, float *x_small, uint32_t T, uint32_t H_p, uint32_t W_p,
+                        uint32_t Hs_p, uint32_t Ws_p, uint32_t C_patch, float scale);
+// Translation of a small-grid clean picture into the full-size latent space. The encoder does not commute with resizing: a small
+// picture's latents hold more fine detail than the same frequencies of the full-size latents, in other channels. The map is the
+// least-squares answer per frequency: 24x24 channel matrices at `knots` radii (share of the small band, max of both axes),
+// blended linearly in between. What it cannot know about the full-size picture it leaves out, as detail still under the noise.
+typedef struct { uint32_t knots, Hs_p, Ws_p; float *radius, *m; } H3SmallMap;   // m: [knots][24 out][24 in]
+int  h3_small_map_load(const char *path, H3SmallMap *map);
+void h3_small_map_free(H3SmallMap *map);
+void h3_spectral_grow_mapped(const float *x_small, float *x_full, uint32_t T, uint32_t H_p, uint32_t W_p,
+                             uint32_t Hs_p, uint32_t Ws_p, const H3SmallMap *map);
+void h3_spectral_grow(const float *x_small, float *x_full, uint32_t T, uint32_t H_p, uint32_t W_p,
+                      uint32_t Hs_p, uint32_t Ws_p, uint32_t C_patch, float gain, float taper);
+
 void h3_pyramid_upsample_renoise(const float *x0_coarse, const float *eps_full, float *x_next_full,
                                  uint32_t T, uint32_t H, uint32_t W, uint32_t C, float sigma_next);
 void h3_pyramid_upsample_renoise_tapered(const float *x0_coarse, const float *eps_full, float *x_next_full,
@@ -117,6 +150,11 @@ float h3_taylor_measure_drift(H3TaylorCache *tc, const float *h_after_b7, uint32
 void  h3_taylor_record_stage(H3TaylorCache *tc, uint32_t stage_idx,
                              const float *h_in, const float *h_out);
 void  h3_taylor_advance_step(H3TaylorCache *tc, float u_cur);
+// How far the residual this stage just produced is from what reuse would have used instead: rel[0] = copy of the
+// previous recorded step, rel[1] = straight-line extrapolation from the last two (-1 without enough history).
+// rel[2] = size of the residual against the hidden state it is added to. Call before h3_taylor_record_stage.
+void  h3_taylor_stage_drift(const H3TaylorCache *tc, uint32_t stage_idx, const float *h_in, const float *h_out,
+                            uint32_t row0, uint32_t row1, float u_cur, float rel[3]);
 void  h3_taylor_apply_video_extrap(const H3TaylorCache *tc, uint32_t stage_idx,
                                    float u_cur, float *h_io, uint32_t num_video);
 void  h3_taylor_apply_video_extrap_ex(const H3TaylorCache *tc, uint32_t stage_idx,

@@ -9,9 +9,12 @@
 #include "h3bt_format.h"
 #include "adaln_cheb.h"
 #include "dit_scheduler.h"
+#include "h3_refs.h"
 #include "h3_block.h"
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/statvfs.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +24,20 @@
 struct W4GemmDimsHost {
     uint32_t M, N, K, num_k_tiles, kt_offset, total_k_tiles;
 };
+
+// System-wide paging counters, to see whether a slow step was waiting on memory rather than on math.
+typedef struct { double pagein, comp, decomp, swapout, swapin, page_mb; } H3VmCounters;
+static H3VmCounters h3_vm_counters(void) {
+    H3VmCounters c = {};
+    vm_statistics64_data_t v;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) == KERN_SUCCESS) {
+        c.pagein = (double)v.pageins; c.comp = (double)v.compressions; c.decomp = (double)v.decompressions;
+        c.swapout = (double)v.swapouts; c.swapin = (double)v.swapins;
+        c.page_mb = (double)vm_kernel_page_size / 1048576.0;
+    }
+    return c;
+}
 
 static double current_phys_footprint_gib(void) {
     task_vm_info_data_t vm;
@@ -269,6 +286,10 @@ static void print_usage(const char *prog) {
     printf("  --keyframes <path>       fl2va keyframe latents [K, 24, H_lat, W_lat] fp32, K = 1 or 2 (Mode A only)\n");
     printf("  --keyframe-anchors <s>   first | last | first,last  [default: first, or first,last for K = 2]\n");
     printf("  --keyframe-t <f>         Level the keyframe rows are held at [default: 0.999]\n");
+    printf("  --refs <path>            Reference pictures from tools/h3_refs.py (characters, places), up to 9\n");
+    printf("  --graft <path>           Ref2VA modulation tables from tools/h3_ref_graft.py (.h3rg)\n");
+    printf("  --graft-blocks <a-b>     Blocks that use them [default: 25-49]\n");
+    printf("  --graft-scope all|refs   Every row, or only the conditioning rows [default: all]\n");
     printf("  --text-tags <path>       Optional [T_text] uint8 per-text-row AdaLN tag (1 = text, 0 = vision block)\n");
     printf("  --height <H> --width <W> --frames <F>  Canvas (multiple of 32) & frames (17n+5) [384x640, 124f]\n");
     printf("  --steps <N>              Denoising steps [default: 4; use 8 for v1.2_8step]\n");
@@ -280,6 +301,14 @@ static void print_usage(const char *prog) {
     printf("  --coarse-taper <f>       Raised-cosine spectral handoff taper 0..1 [default: 1.0]\n");
     printf("  --reuse-end <0|31|43>    Middle-layer reuse end block (8..N) on late steps (-1=auto: 0 in A, 31 in B)\n");
     printf("  --active-pct <0..100>    Active-Set Token Flow: top-p%% drifting video tokens kept exact on reused layers [default: 0]\n");
+    printf("  --reuse-steps <a,b>      Steps whose middle layers (8-43) come from the step before, e.g. 5,7 [default: none]\n");
+    printf("  --freeze refs|cond       Compute the reference (or all conditioning) rows once and reuse their keys and values [default: off]\n");
+    printf("  --freeze-at <a,b>        Steps that compute them again [default: 1]\n");
+    printf("  --drop-blocks <list>     Leave these blocks out of every step, e.g. 6-11,13,15 [default: none]\n");
+    printf("  --dense-steps <n>        First steps with full attention [default: 2]\n");
+    printf("  --small-steps <n>        First steps run on a smaller picture grid, where all that stands above the noise fits [default: 0]\n");
+    printf("  --small-scale <f,f,..>   Side of that grid against the full one, 0.4 to 0.9; one value, or one per small step [default: 0.667]\n");
+    printf("  --small-map <file>       Translate the small picture into full-size latents when the size changes (tools/parity/small_map_*.bin)\n");
     printf("  --taylor-damping <f>     Canonical-u 1st-order Taylor damping on reused residuals (0=zero-order copy) [default: 0.0]\n");
     printf("  --seed <N>               Deterministic RNG seed [default: 42]\n");
     printf("  --holobit <path>         HOLO-BIT / Balanced-Ternary .h3bt side-car (auto-detects <model>.h3bt)\n");
@@ -289,6 +318,8 @@ static void print_usage(const char *prog) {
     printf("  --amx-i8                 Enable .S signed AMX_MATINT INT8 (sh=3, kc=512) on video AMX rows (Audio/Text exact FP16)\n");
     printf("  --no-ane                 Disable Direct ANE (GPU+AMX fallback)\n");
 }
+
+#define H3_MAX_SMALL 4u   // different grid sizes one render may use (--small-scale)
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
@@ -326,12 +357,26 @@ int main(int argc, const char **argv) {
         const char *kf_anchors = NULL;
         const char *text_tags_path = NULL;
         float keyframe_t = 0.999f;
+        // ref2va references: more conditioning rows, plus the Ref2VA checkpoint's modulation tables
+        const char *refs_path = NULL;
+        const char *graft_path = NULL;
+        unsigned graft_lo = 25u, graft_hi = 49u;
+        int graft_refs_only = 0;
         int dense_attn = 0;
         uint32_t sparse_pct = 0u; // 0 = exact dense in Mode A; Mode B defaults to 25% Tri-Silicon SVG-EAR Sparse!
         int coarse_steps_opt = -1; // -1 = auto (0 in Mode A, 1 in Mode B)
         float coarse_taper = 1.0f; // Raised-cosine spectral handoff taper (0..1)
         int reuse_end_opt = -1;    // -1 = auto (0 in Mode A, 31 in Mode B); 0=off, 31=8..31, 43=8..43
         uint32_t active_pct = 0u;  // 0..100% highest-drift video tokens kept exact on reused middle layers
+        uint32_t reuse_mask = 0u;  // --reuse-steps: bit s-1 = step s takes the middle layers from the step before it
+        uint32_t dense_steps = 2u; // --dense-steps: first steps with full attention (sparse after that)
+        uint32_t small_steps = 0u; // --small-steps: first steps on a smaller picture grid
+        float small_scale[32];     // --small-scale: side of that grid / side of the full one, for each small step
+        uint32_t small_given = 0u;
+        const char *small_map_path = NULL;
+        uint64_t drop_mask = 0ull; // --drop-blocks: bit l = block l is left out of every step
+        int      freeze_opt = 0;   // --freeze: 1 = reference pictures, 2 = all conditioning rows (text, keyframes, references)
+        uint32_t freeze_mask = 1u; // --freeze-at: steps that compute those rows and record them; the others reuse the last record
         float taylor_damping = 0.0f; // 0.0 = zero-order copy (cos=0.99+), 0.25..0.5 = damped canonical-u Taylor!
         for (int i = 3; i < argc; ++i) {
             if      (strcmp(argv[i], "--prompt-embeds") == 0 && i + 1 < argc) prompt_path = argv[++i];
@@ -359,9 +404,55 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--seed") == 0          && i + 1 < argc) seed        = (uint64_t)atoll(argv[++i]);
             else if (strcmp(argv[i], "--sparse-pct") == 0    && i + 1 < argc) sparse_pct  = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--coarse-steps") == 0  && i + 1 < argc) coarse_steps_opt = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--small-steps") == 0   && i + 1 < argc) small_steps = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--small-map") == 0     && i + 1 < argc) small_map_path = argv[++i];
+            else if (strcmp(argv[i], "--small-scale") == 0   && i + 1 < argc) {
+                small_given = 0u;
+                for (const char *q = argv[++i]; *q && small_given < 32u; ) {
+                    char *e = NULL; const float v = strtof(q, &e);
+                    if (e == q || !(v >= 0.4f && v <= 0.9f)) { fprintf(stderr, "FATAL: --small-scale wants 0.4 to 0.9, e.g. 0.667 or 0.5,0.5,0.667\n"); return 1; }
+                    small_scale[small_given++] = v; q = (*e == ',') ? e + 1 : e;
+                    if (e == q && *e) { fprintf(stderr, "FATAL: cannot read --small-scale %s\n", argv[i]); return 1; }
+                }
+            }
             else if (strcmp(argv[i], "--coarse-taper") == 0  && i + 1 < argc) coarse_taper = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--reuse-end") == 0     && i + 1 < argc) reuse_end_opt = atoi(argv[++i]);
             else if (strcmp(argv[i], "--active-pct") == 0    && i + 1 < argc) active_pct = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--dense-steps") == 0   && i + 1 < argc) dense_steps = (uint32_t)atoi(argv[++i]);
+            else if (strcmp(argv[i], "--freeze") == 0        && i + 1 < argc) {
+                ++i; freeze_opt = strcmp(argv[i], "refs") == 0 ? 1 : (strcmp(argv[i], "cond") == 0 ? 2 : (strcmp(argv[i], "off") == 0 ? 0 : -1));
+                if (freeze_opt < 0) { fprintf(stderr, "FATAL: --freeze wants refs, cond or off\n"); return 1; }
+            }
+            else if (strcmp(argv[i], "--freeze-at") == 0     && i + 1 < argc) {
+                freeze_mask = 1u;   // step 1 always records
+                for (const char *c = argv[++i]; *c;) {
+                    const int k = atoi(c);
+                    if (k < 1 || k > 32) { fprintf(stderr, "FATAL: --freeze-at wants step numbers, e.g. 1,5\n"); return 1; }
+                    freeze_mask |= 1u << (k - 1);
+                    while (*c && *c != ',') ++c;
+                    if (*c == ',') ++c;
+                }
+            }
+            else if (strcmp(argv[i], "--drop-blocks") == 0   && i + 1 < argc) {
+                for (const char *c = argv[++i]; *c;) {
+                    int a = 0, b = 0, used = 0;
+                    if (sscanf(c, "%d-%d%n", &a, &b, &used) != 2) { used = 0; if (sscanf(c, "%d%n", &a, &used) != 1) used = 0; b = a; }
+                    if (used == 0 || a < 1 || b < a || b > 62) { fprintf(stderr, "FATAL: --drop-blocks wants block numbers, e.g. 6-11,13,15\n"); return 1; }
+                    for (int k = a; k <= b; ++k) drop_mask |= 1ull << k;
+                    c += used;
+                    if (*c == ',') ++c;
+                }
+            }
+            else if (strcmp(argv[i], "--reuse-steps") == 0   && i + 1 < argc) {
+                for (const char *c = argv[++i]; *c;) {
+                    const int s = atoi(c);
+                    if (s < 3 || s > 31) { fprintf(stderr, "FATAL: --reuse-steps wants step numbers from 3 up, e.g. 5,7\n"); return 1; }
+                    reuse_mask |= 1u << (s - 1);
+                    while (*c && *c != ',') ++c;
+                    if (*c == ',') ++c;
+                }
+                if (reuse_mask & (reuse_mask << 1)) { fprintf(stderr, "FATAL: --reuse-steps cannot name two steps in a row\n"); return 1; }
+            }
             else if (strcmp(argv[i], "--taylor-damping") == 0 && i + 1 < argc) taylor_damping = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--dense-attn") == 0)                    dense_attn  = 1;
             else if (strcmp(argv[i], "--holobit") == 0       && i + 1 < argc) holobit_path = argv[++i];
@@ -376,6 +467,12 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--keyframes") == 0        && i + 1 < argc) kf_path        = argv[++i];
             else if (strcmp(argv[i], "--keyframe-anchors") == 0 && i + 1 < argc) kf_anchors     = argv[++i];
             else if (strcmp(argv[i], "--keyframe-t") == 0       && i + 1 < argc) keyframe_t     = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--refs") == 0             && i + 1 < argc) refs_path      = argv[++i];
+            else if (strcmp(argv[i], "--graft") == 0            && i + 1 < argc) graft_path     = argv[++i];
+            else if (strcmp(argv[i], "--graft-blocks") == 0     && i + 1 < argc) {
+                if (sscanf(argv[++i], "%u-%u", &graft_lo, &graft_hi) != 2) { fprintf(stderr, "FATAL: --graft-blocks wants a-b, e.g. 25-49\n"); return 1; }
+            }
+            else if (strcmp(argv[i], "--graft-scope") == 0      && i + 1 < argc) graft_refs_only = (strcmp(argv[++i], "refs") == 0);
             else if (strcmp(argv[i], "--text-tags") == 0        && i + 1 < argc) text_tags_path = argv[++i];
         }
 
@@ -554,8 +651,19 @@ int main(int argc, const char **argv) {
         if (init_vid != NULL || steps < 4u) coarse_steps = 0u;
         uint32_t reuse_end = (reuse_end_opt >= 0) ? (uint32_t)reuse_end_opt : (mode_b ? 31u : 0u);
         if (reuse_end > 0u && reuse_end != 31u && reuse_end != 43u) reuse_end = (reuse_end >= 38u) ? 43u : 31u;
+        if (reuse_mask && reuse_end_opt < 0) reuse_end = 43u;
         if (steps < 4u) reuse_end = 0u;
+        if (reuse_mask >> steps) { fprintf(stderr, "FATAL: --reuse-steps names a step past --steps\n"); return 1; }
         if (active_pct > 100u) active_pct = 100u;
+        if (small_steps > 0u) {
+            if (init_vid || coarse_steps > 0u || reuse_end > 0u || merge_pct > 0u) {
+                fprintf(stderr, "FATAL: --small-steps cannot be combined with --init-video, --mode B, coarse steps, reuse or merge\n");
+                return 1;
+            }
+            if (small_steps >= steps || small_steps > 31u) { fprintf(stderr, "FATAL: --small-steps must leave at least one full-size step\n"); return 1; }
+            if (small_given > 1u && small_given != small_steps) { fprintf(stderr, "FATAL: --small-scale has %u sizes for %u small steps\n", small_given, small_steps); return 1; }
+            for (uint32_t k = 0; k < small_steps; ++k) small_scale[k] = small_given == 0u ? 0.667f : (small_given == 1u ? small_scale[0] : small_scale[k]);
+        }
 
         // fl2va keyframes: normalized VAE latents of the first and/or last frame, [K, 24, H_lat, W_lat] fp32
         uint32_t num_kf = 0u;
@@ -598,10 +706,70 @@ int main(int argc, const char **argv) {
             }
         }
 
+        // ref2va references: rows after the keyframe rows, each picture at its own size
+        H3Refs refs = {};
+        if (refs_path) {
+            if (coarse_steps > 0u) {
+                fprintf(stderr, "FATAL: --refs cannot be combined with coarse pyramid steps (pass --coarse-steps 0 or --mode A)\n");
+                return 1;
+            }
+            if (h3_refs_load(refs_path, &refs) != 0) return 1;
+        }
+
         const uint8_t kf_tag = adaptive_hires ? 4u : 3u;
         H3PackedLayout fullL, coarseL;
-        h3_layout_build_kf_ex(&fullL, T_lat, H_patch, W_patch, N_audio, T_text, 0, num_kf, kf_is_last, kf_tag, riflex);
+        h3_layout_build_refs(&fullL, T_lat, H_patch, W_patch, N_audio, T_text, 0, num_kf, kf_is_last, kf_tag, riflex,
+                             refs.count, refs.h, refs.w);
         h3_layout_build(&coarseL, T_lat, H_patch, W_patch, N_audio, T_text, 1);
+        // Small-grid steps: the layout of a real clip of that size, with the same text, sound, keyframes and references.
+        // MiniMax-H3 spreads its picture positions over the same range at every size, so nothing else needs to change.
+        H3PackedLayout smallL[H3_MAX_SMALL] = {};
+        uint32_t Hs_patch[H3_MAX_SMALL] = {}, Ws_patch[H3_MAX_SMALL] = {}, num_small = 0u, small_of[32] = {};
+        float small_r[H3_MAX_SMALL] = {};   // the picture part of a band-limited clip is this much stronger against unit noise there
+        for (uint32_t k = 0; k < small_steps && k < 32u; ++k) {
+            const uint32_t hs = (uint32_t)lrintf((float)H_patch * small_scale[k]), ws = (uint32_t)lrintf((float)W_patch * small_scale[k]);
+            if (hs < 4u || ws < 4u) { fprintf(stderr, "FATAL: --small-scale %.2f is too small for %ux%u\n", small_scale[k], width, height); return 1; }
+            uint32_t g = 0u;
+            while (g < num_small && !(Hs_patch[g] == hs && Ws_patch[g] == ws)) ++g;
+            if (g == num_small) {
+                if (num_small == H3_MAX_SMALL) { fprintf(stderr, "FATAL: --small-scale allows %u different sizes\n", H3_MAX_SMALL); return 1; }
+                Hs_patch[g] = hs; Ws_patch[g] = ws; num_small++;
+                small_r[g] = sqrtf((float)(H_patch * W_patch) / (float)(hs * ws));
+                h3_layout_build_refs(&smallL[g], T_lat, hs, ws, N_audio, T_text, 0, num_kf, kf_is_last, kf_tag, riflex, refs.count, refs.h, refs.w);
+            }
+            small_of[k] = g;
+        }
+        H3SmallMap small_map = {};
+        if (small_map_path && small_steps > 0u) {
+            if (h3_small_map_load(small_map_path, &small_map) != 0) return 1;
+            if (num_small != 1u || small_map.Hs_p != Hs_patch[0] || small_map.Ws_p != Ws_patch[0]) {
+                fprintf(stderr, "FATAL: %s is for a %ux%u small grid; this render uses %s\n", small_map_path, small_map.Ws_p * 32u, small_map.Hs_p * 32u,
+                        num_small != 1u ? "more than one size" : "another size");
+                return 1;
+            }
+        }
+
+        // Ref2VA modulation tables. They are written against one container: check it is this one.
+        H3Graft graft = {};
+        __fp16 *graft_mod = NULL;
+        if (graft_path) {
+            if (h3_graft_load(graft_path, hdr.adaln_rank, 6u * H3_HIDDEN_SIZE * H3_MODALITY_NUM, graft_lo, graft_hi,
+                              graft_refs_only, &graft) != 0) return 1;
+            const size_t sc_bytes = (size_t)graft.hdr.out_dim * 2u;
+            void *sc = malloc(sc_bytes);
+            FILE *cf = fopen(h3m1_path, "rb");
+            const uint64_t off = hdr.off_blocks + (uint64_t)graft.hdr.first_block * hdr.block_stride + L.off_adaln_scale;
+            const int read_ok = sc && cf && fseeko(cf, (off_t)off, SEEK_SET) == 0 && fread(sc, 1u, sc_bytes, cf) == sc_bytes;
+            if (cf) fclose(cf);
+            const int same = read_ok && h3_fnv1a(sc, sc_bytes) == graft.hdr.table_hash &&
+                             h3_fnv1a(basis.V_r, (size_t)hdr.adaln_rank * H3_TIME_EMBED_DIM * 4u) == graft.hdr.basis_hash;
+            free(sc);
+            if (!same) {
+                fprintf(stderr, "FATAL: %s was not made for %s; rebuild it with tools/h3_ref_graft.py --dit <model>\n", graft_path, h3m1_path);
+                return 1;
+            }
+            graft_mod = (__fp16 *)h3_alloc_aligned(64, (size_t)6u * 5u * H3_HIDDEN_SIZE * 2u);
+        }
 
         // Optional per-text-row AdaLN tags (a keyframe's vision block is tagged video = 0 by MiniMax-H3)
         // Track where the user's trailing prompt text starts (right after the last vision token!)
@@ -618,6 +786,7 @@ int main(int argc, const char **argv) {
                 if (tt[k] > 2u) { fprintf(stderr, "FATAL: text tag %u at row %u (allowed: 0, 1, 2)\n", tt[k], k); return 1; }
                 fullL.token_tags[fullL.num_video + N_audio + k]     = tt[k];
                 coarseL.token_tags[coarseL.num_video + N_audio + k] = tt[k];
+                for (uint32_t g = 0; g < num_small; ++g) smallL[g].token_tags[smallL[g].num_video + N_audio + k] = tt[k];
                 if (tt[k] == 0u && k + 1u < T_text) prompt_text_offset = k + 1u;
             }
             free(tt);
@@ -666,6 +835,10 @@ int main(int argc, const char **argv) {
             uint32_t estMgSeq = (((fullL.num_video * (100u - merge_pct)) / 100u + N_audio + T_text + fullL.num_keyframe_rows + 63u) / 64u) * 64u;
             [engine prepareMultigridAneForSeq:estMgSeq];
         }
+        // A clip this short leaves the ANE's normal slab too large for the smallest grid: compile a smaller one too.
+        uint32_t minSmall = fullL.seq_len;
+        for (uint32_t g = 0; g < num_small; ++g) if (smallL[g].seq_len < minSmall) minSmall = smallL[g].seq_len;
+        if (num_small > 0u && minSmall < 7424u) [engine prepareMultigridAneForSeq:minSmall];
         engine.enableAneAttn = use_ane_attn;
         engine.useAmxInt8    = amx_i8;
         // AdaLN slots: 3 (base), 4 (adaptive hires OR keyframes), 5 (keyframe-anchored adaptive hires!)
@@ -700,6 +873,14 @@ int main(int argc, const char **argv) {
                width, height, num_frames, (double)num_frames / 24.0, T_lat, H_lat, W_lat, T_audio);
         printf("Packed Seq    : Full S=%u (%u video + %u audio + %u text) | Steps: %u (sv=%.1f sa=%.1f str=%.2f beta=%.2f gam=%.2f)\n",
                fullL.seq_len, fullL.num_video, N_audio, T_text, steps, shift_v, shift_a, t_start_fg, ode_beta, knot_gamma);
+        for (uint32_t k = 0; k < small_steps; ++k) {
+            uint32_t e = k; const uint32_t g = small_of[k];
+            while (e + 1u < small_steps && small_of[e + 1u] == g) ++e;
+            printf("Small grid    : steps %u-%u at %ux%u, S=%u (%u video) | noise clock x%.3f\n", k + 1u, e + 1u, Ws_patch[g] * 32u, Hs_patch[g] * 32u,
+                   smallL[g].seq_len, smallL[g].num_video, small_r[g]);
+            k = e;
+        }
+        if (small_map.m) printf("Small map     : %u bands, applied after step %u (%s)\n", small_map.knots, small_steps, small_map_path);
         printf("Mode / Seed   : Mode %s%s%s | seed=%llu | pGain=%.2f nCorr=%.2f riflex=%s ear=%s",
                mode_b ? "B (Stack)" : "A (Exact-Grid)", init_vid ? " [HIRES]" : "",
                (engine.modSlots == 5u) ? " [PENTA-5SLOT]" : (adaptive_hires ? " [ADAPTIVE-4SLOT]" : ""),
@@ -713,6 +894,8 @@ int main(int argc, const char **argv) {
         // 6. Draw exact initial Gaussian noise (or load & re-noise Stage-1 latents for 2-Stage Hires Refine!)
         float *vid_eps_raster = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         float *vid_x_raster   = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
+        float *vid_x_small    = small_steps > 0u ? (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u) : NULL;
+        float *vid_x0_full    = small_steps > 0u ? (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u) : NULL;
         float *vid_x_coarse   = (float *)h3_alloc_aligned(64, (size_t)coarseL.num_video * H3_VIDEO_PATCH_DIM * 4u);
         float *aud_x          = (float *)h3_alloc_aligned(64, (size_t)N_audio * H3_AUDIO_CHANNELS * 4u);
         float *vid_D_prev     = (float *)h3_alloc_aligned(64, (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM * 4u);
@@ -740,26 +923,70 @@ int main(int argc, const char **argv) {
         // Keyframe rows: noised once to keyframe_t, patchified and projected once. The denoising loop feeds them
         // on every step at t = max(t_video, keyframe_t) and never writes them (MiniMax-H3 fl2va).
         const uint32_t N_kf = fullL.num_keyframe_rows;
-        float *kf_hidden = NULL;
-        if (N_kf > 0u) {
-            const size_t kf_n = (size_t)num_kf * 24u * H_lat * W_lat;
-            float *kf_eps  = (float *)h3_alloc_aligned(64, kf_n * sizeof(float));
-            float *kf_rows = (float *)h3_alloc_aligned(64, (size_t)N_kf * H3_VIDEO_PATCH_DIM * sizeof(float));
-            kf_hidden      = (float *)h3_alloc_aligned(64, (size_t)N_kf * H3_HIDDEN_SIZE * sizeof(float));
+        float *kf_hidden = NULL, *kf_hidden_small[H3_MAX_SMALL] = {};
+        auto build_kf_rows = [&](const H3PackedLayout *KL, const float *klat, uint32_t Hk, uint32_t Wk) -> float * {
+            const uint32_t nRows = KL->num_keyframe_rows;
+            const size_t kf_n = (size_t)num_kf * 96u * Hk * Wk;
+            size_t eps_n = kf_n;
+            for (uint32_t i = 0; i < refs.count; ++i) {
+                const size_t n = (size_t)96u * refs.h[i] * refs.w[i];
+                if (n > eps_n) eps_n = n;
+            }
+            float *kf_eps  = (float *)h3_alloc_aligned(64, eps_n * sizeof(float));
+            float *kf_rows = (float *)h3_alloc_aligned(64, (size_t)nRows * H3_VIDEO_PATCH_DIM * sizeof(float));
+            float *out     = (float *)h3_alloc_aligned(64, (size_t)nRows * H3_HIDDEN_SIZE * sizeof(float));
             fill_randn(kf_eps, kf_n, seed + 500009ULL);
-            h3_keyframe_pack_rows(kf_lat, kf_eps, keyframe_t, num_kf, H_patch, W_patch, kf_rows);
+            if (num_kf > 0u) h3_keyframe_pack_rows(klat, kf_eps, keyframe_t, num_kf, Hk, Wk, kf_rows);
+            // References: one noise draw each, same level, packed in the order given
+            size_t ref_at = nRows - KL->num_ref_rows;
+            for (uint32_t i = 0; i < refs.count; ++i) {
+                fill_randn(kf_eps, (size_t)96u * refs.h[i] * refs.w[i], seed + 600011ULL + i);
+                h3_keyframe_pack_rows(refs.lat[i], kf_eps, keyframe_t, 1u, refs.h[i], refs.w[i], kf_rows + ref_at * H3_VIDEO_PATCH_DIM);
+                ref_at += (size_t)refs.h[i] * refs.w[i];
+            }
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                        (int)N_kf, (int)H3_HIDDEN_SIZE, (int)H3_VIDEO_PATCH_DIM,
+                        (int)nRows, (int)H3_HIDDEN_SIZE, (int)H3_VIDEO_PATCH_DIM,
                         1.0f, kf_rows, (int)H3_VIDEO_PATCH_DIM, proj_in_w, (int)H3_VIDEO_PATCH_DIM,
-                        0.0f, kf_hidden, (int)H3_HIDDEN_SIZE);
-            for (uint32_t r = 0; r < N_kf; ++r) {
-                float *dst = kf_hidden + (size_t)r * H3_HIDDEN_SIZE;
+                        0.0f, out, (int)H3_HIDDEN_SIZE);
+            for (uint32_t r = 0; r < nRows; ++r) {
+                float *dst = out + (size_t)r * H3_HIDDEN_SIZE;
                 for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dst[d] += proj_in_b[d];
             }
             free(kf_eps); free(kf_rows);
-            printf("Keyframes     : %u (%s%s%s) -> %u conditioning rows held at t=%.4f\n\n",
+            return out;
+        };
+        if (N_kf > 0u) {
+            const uint32_t N_kf_frames = N_kf - fullL.num_ref_rows;
+            kf_hidden = build_kf_rows(&fullL, kf_lat, H_patch, W_patch);
+            for (uint32_t g = 0; g < num_small; ++g) {
+                const uint32_t hs = Hs_patch[g], ws = Ws_patch[g];
+                float *klat_s = NULL;
+                if (num_kf > 0u) {   // the same still at the small size: [K, 24, H, W] planes -> patch rows -> resize -> planes
+                    const size_t nF = (size_t)num_kf * H_patch * W_patch * 96u, nS = (size_t)num_kf * hs * ws * 96u;
+                    float *rf = (float *)h3_alloc_aligned(64, nF * 4u), *rs = (float *)h3_alloc_aligned(64, nS * 4u);
+                    float *z = (float *)calloc(nF, 4u);
+                    klat_s = (float *)h3_alloc_aligned(64, nS * 4u);
+                    h3_keyframe_pack_rows(kf_lat, z, 1.0f, num_kf, H_patch, W_patch, rf);
+                    h3_spectral_shrink(rf, rs, num_kf, H_patch, W_patch, hs, ws, 96u, 1.0f / small_r[g]);
+                    for (uint32_t i = 0; i < num_kf; ++i)
+                        for (uint32_t c = 0; c < 24u; ++c)
+                            for (uint32_t y = 0; y < hs * 2u; ++y)
+                                for (uint32_t x = 0; x < ws * 2u; ++x)
+                                    klat_s[(((size_t)i * 24u + c) * (hs * 2u) + y) * (ws * 2u) + x] =
+                                        rs[((size_t)(i * hs + y / 2u) * ws + x / 2u) * 96u + (c * 2u + (y & 1u)) * 2u + (x & 1u)];
+                    free(rf); free(rs); free(z);
+                }
+                kf_hidden_small[g] = build_kf_rows(&smallL[g], klat_s, hs, ws);
+                free(klat_s);
+            }
+            if (num_kf > 0u) printf("Keyframes     : %u (%s%s%s) -> %u conditioning rows held at t=%.4f\n",
                    num_kf, kf_is_last[0] ? "last" : "first", (num_kf > 1u) ? ", " : "",
-                   (num_kf > 1u) ? (kf_is_last[1] ? "last" : "first") : "", N_kf, keyframe_t);
+                   (num_kf > 1u) ? (kf_is_last[1] ? "last" : "first") : "", N_kf_frames, keyframe_t);
+            if (refs.count > 0u) printf("References    : %u pictures -> %u conditioning rows (%.0f%% of the sequence)\n",
+                   refs.count, refs.rows, 100.0 * refs.rows / fullL.seq_len);
+            if (graft.data) printf("Ref2VA graft  : blocks %u-%u, %s | %s\n", graft.lo, graft.hi,
+                   graft.refs_only ? "conditioning rows only" : "all rows", graft.hdr.label);
+            printf("\n");
         }
 
         if (init_vid) {
@@ -913,12 +1140,70 @@ int main(int argc, const char **argv) {
         uint8_t  *act_mask   = NULL;
         if (reuse_end > 0u) {
             h3_taylor_cache_init(&tcache, fullL.seq_len);
+            for (uint32_t st = 0; st < 3u; ++st) {   // a stage that starts or ends on a dropped block moves to the nearest kept one
+                while (tcache.stage_start[st] < tcache.stage_end[st] && ((drop_mask >> tcache.stage_start[st]) & 1ull)) tcache.stage_start[st]++;
+                if ((drop_mask >> tcache.stage_end[st]) & 1ull) { fprintf(stderr, "FATAL: --drop-blocks cannot take blocks 19, 31 or 43 together with reuse\n"); return 1; }
+            }
+            if (((drop_mask >> 20) & 1ull) || ((drop_mask >> 32) & 1ull)) { fprintf(stderr, "FATAL: --drop-blocks cannot take blocks 20 or 32 together with reuse\n"); return 1; }
             hStageSnap = (float    *)h3_alloc_aligned(64, (size_t)fullL.seq_len * H3_HIDDEN_SIZE * 4u);
             act_idx    = (uint32_t *)h3_alloc_aligned(64, (size_t)fullL.num_video * sizeof(uint32_t));
             act_mask   = (uint8_t  *)h3_alloc_aligned(64, (size_t)fullL.num_video);
         }
 
         double total_sec = 0.0, peak_rss = current_phys_footprint_gib();
+
+        uint32_t keepL[64], nKeep = 0u;
+        for (uint32_t l = 0; l < hdr.logical_layers && l < 64u; ++l) if (!((drop_mask >> l) & 1ull)) keepL[nKeep++] = l;
+        if (hdr.logical_layers > 64u || nKeep < 4u) { fprintf(stderr, "FATAL: --drop-blocks leaves too few blocks\n"); return 1; }
+        if (nKeep < hdr.logical_layers) printf("Blocks        : %u of %u run (--drop-blocks)\n", nKeep, hdr.logical_layers);
+
+        // Frozen conditioning rows. Their keys and values (28 KB a row and block) go to a file next to the output and are streamed
+        // back with the weights, so they cost no memory beyond two blocks' worth.
+        const uint32_t frzFrom = freeze_opt == 1 ? fullL.num_video + N_audio + T_text + (N_kf - fullL.num_ref_rows) : fullL.num_video + N_audio;
+        const uint32_t frzValid = fullL.num_video + N_audio + T_text + N_kf;
+        const uint32_t frzRows = (freeze_opt && frzValid > frzFrom) ? frzValid - frzFrom : 0u;
+        const size_t   frzBytes = (size_t)frzRows * 2u * H3_NUM_HEADS * 128u * 2u;
+        const uint32_t frzLive = ((frzFrom + 63u) / 64u) * 64u;
+        id<MTLBuffer> kvRing[2] = { nil, nil };
+        id<MTLIOFileHandle> kvFile = nil;
+        char kvPath[1100] = ""; int kvFd = -1;
+        int freeze_on = (frzRows > 0u && frzValid > frzLive && reuse_end == 0u && merge_pct == 0u && coarse_steps == 0u && steps >= 2u);
+        if (freeze_opt && !freeze_on) printf("Frozen rows   : off (nothing to freeze, or not possible with reuse, merge or coarse steps)\n");
+        if (freeze_on) {
+            snprintf(kvPath, sizeof(kvPath), "%s.kv", out_vid ? out_vid : "/tmp/h3_t6000");
+            kvFd = open(kvPath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+            struct statvfs fs = {};
+            const double need = (double)frzBytes * nKeep;
+            if (kvFd < 0 || fstatvfs(kvFd, &fs) != 0 || (double)fs.f_bavail * (double)fs.f_frsize < need + 4e9) {
+                printf("Frozen rows   : off (needs %.1f GB of free disk while it runs)\n", need * 1e-9 + 4.0);
+                if (kvFd >= 0) { close(kvFd); unlink(kvPath); kvFd = -1; }
+                freeze_on = 0;
+            } else {
+#ifdef F_NOCACHE
+                fcntl(kvFd, F_NOCACHE, 1);   // keep these out of the file cache: memory is the scarce part on this machine
+#endif
+                kvRing[0] = [dev newBufferWithLength:frzBytes options:MTLResourceStorageModeShared];
+                kvRing[1] = [dev newBufferWithLength:frzBytes options:MTLResourceStorageModeShared];
+                if (num_kf > 0u && freeze_opt == 2)   // a start frame changes its number of rows with the grid: record again there
+                    for (uint32_t k = 1; k <= small_steps && k < 32u; ++k) if (k == small_steps || small_of[k] != small_of[k - 1u]) freeze_mask |= 1u << k;
+                printf("Frozen rows   : %u of %u (%s), %.1f GB on disk while it runs\n", frzRows, frzValid, freeze_opt == 1 ? "references" : "text, keyframes and references", need * 1e-9);
+            }
+        }
+
+        // H3_BLOCK_INFLUENCE=1: how much each block turns the rows it is given (1 - cosine of a row before and after), on a
+        // sample of video rows and every audio row. Printed at the end; the blocks with the smallest numbers are the ones to try dropping.
+        const char *envInf = getenv("H3_BLOCK_INFLUENCE");
+        const int   influence = (envInf && atoi(envInf) > 0 && reuse_end == 0u && merge_pct == 0u);
+        const uint32_t infV = (fullL.num_video + 15u) / 16u, infN = infV + N_audio;
+        float  *infH = influence ? (float *)h3_alloc_aligned(64, (size_t)infN * H3_HIDDEN_SIZE * 4u) : NULL;
+        double infSum[64][2] = {}, infMax[64][2] = {};
+
+        {
+            NSMutableArray *res = [NSMutableArray arrayWithObjects:ring[0], ring[1], bufH, bufMod, bufIdx, bufCos, bufSin, nil];
+            id<MTLBuffer> opt[] = { bufHAudio, bufIdxAudio, bufCosAudio, bufSinAudio, bufHMg, bufIdxMg, bufCosMg, bufSinMg, kvRing[0], kvRing[1] };
+            for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); ++i) if (opt[i]) [res addObject:opt[i]];
+            if ([engine makeResident:res]) printf("Buffers       : held resident\n");
+        }
 
         // ====================================================================
         // MAIN MINIMAX-H3 DENOISING LOOP
@@ -930,7 +1215,13 @@ int main(int argc, const char **argv) {
             const float sig_bg_next= sched_bg.sigmas_v[step + 1u];
             const float sig_a      = sched.sigmas_a[step];
             const float sig_a_next = sched.sigmas_a[step + 1u];
-            const float t_v  = 1.0f - sig_v;
+            // On the small grid the picture is small_r times stronger against the noise, so the model is asked about a later
+            // moment: x = t*x0 + sig*eps becomes r*t*x0s + sig*eps, divided by (r*t + sig). The full-size clock is untouched.
+            const int   step_small = (step < small_steps);
+            const uint32_t sg      = step_small ? small_of[step] : 0u;
+            const float small_div  = step_small ? (sig_v + small_r[sg] * (1.0f - sig_v)) : 1.0f;
+            const float sig_m      = sig_v / small_div;      // noise level the model sees
+            const float t_v  = 1.0f - sig_m;
             const float t_bg = 1.0f - sig_bg;
             const float t_a  = 1.0f - sig_a;
             const float t_kf = fmaxf(t_v, keyframe_t);
@@ -940,7 +1231,11 @@ int main(int argc, const char **argv) {
             if (coarse_steps > 0u && step < coarse_steps) {
                 step_coarse = 1;
             }
-            if (reuse_end > 0u && !step_coarse && steps >= 4u) {
+            if (reuse_mask && reuse_end > 0u && !step_coarse) {
+                // Every full step records what its middle layers added; the named steps add the last record instead.
+                if ((reuse_mask >> step) & 1u) step_taylor_skip = (tcache.history_len >= 1);
+                else if (step >= 1u && (reuse_mask >> step)) step_record_tc = 1;
+            } else if (reuse_end > 0u && !step_coarse && steps >= 4u) {
                 if (steps == 4u) {
                     if (step == 1u || step == 2u) step_record_tc = 1;
                     else if (step == 3u && tcache.history_len >= 1) step_taylor_skip = 1;
@@ -951,10 +1246,12 @@ int main(int argc, const char **argv) {
                 }
             }
 
-            const H3PackedLayout *CurL = step_coarse ? &coarseL : &fullL;
+            const H3PackedLayout *CurL = step_small ? &smallL[sg] : (step_coarse ? &coarseL : &fullL);
             const uint32_t S = CurL->seq_len;
             const uint32_t NV = CurL->num_video;
-            const float *cur_vid_raster = step_coarse ? vid_x_coarse : vid_x_raster;
+            if (step_small && !(small_map.m && step > 0u))   // with a map the small picture keeps its own state between steps
+                h3_spectral_shrink(vid_x_raster, vid_x_small, T_lat, H_patch, W_patch, Hs_patch[sg], Ws_patch[sg], H3_VIDEO_PATCH_DIM, 1.0f / small_div);
+            const float *cur_vid_raster = step_small ? vid_x_small : (step_coarse ? vid_x_coarse : vid_x_raster);
 
             // Gather video patches in 3D Morton order -> FP32 proj_in (96 -> 5376)
             for (uint32_t m = 0; m < NV; ++m) {
@@ -988,9 +1285,9 @@ int main(int argc, const char **argv) {
                 for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) dst[d] = src[d] + audio_proj_in_b[d];
             }
             memcpy(hDst + (size_t)(NV + N_audio) * H3_HIDDEN_SIZE, text_embeds, (size_t)T_text * H3_HIDDEN_SIZE * 4u);
-            const uint32_t stepKf = step_coarse ? 0u : N_kf; // keyframe rows follow the text rows
+            const uint32_t stepKf = step_coarse ? 0u : CurL->num_keyframe_rows; // keyframe rows follow the text rows
             if (stepKf > 0u) {
-                memcpy(hDst + (size_t)(NV + N_audio + T_text) * H3_HIDDEN_SIZE, kf_hidden, (size_t)stepKf * H3_HIDDEN_SIZE * 4u);
+                memcpy(hDst + (size_t)(NV + N_audio + T_text) * H3_HIDDEN_SIZE, step_small ? kf_hidden_small[sg] : kf_hidden, (size_t)stepKf * H3_HIDDEN_SIZE * 4u);
             }
 
             memcpy(bufIdx.contents, CurL->token_tags, S);
@@ -1022,7 +1319,7 @@ int main(int argc, const char **argv) {
             // Step-Adaptive Sparsity: On full generation (!init_vid), ALWAYS run 100% Exact Dense on
             // Steps 0..1 (where global prompt adherence, layout & 3D motion form!), then GPU+AMX
             // Co-Exec Audio/Keyframe-Exact Sparse on middle layers (6..43) for Steps 2..steps-1!
-            const int allow_sparse_step = (init_vid != NULL) || (steps < 4u) || (step >= 2u);
+            const int allow_sparse_step = !step_small && ((init_vid != NULL) || (steps < 4u) || (step >= dense_steps));
             if (!dense_attn && allow_sparse_step && realCubes > 48u && eff_pct > 0u && eff_pct < 100u) {
                 uint32_t pinnedCnt = (realCubes > pinStartCube ? (realCubes - pinStartCube) : 0u) + 3u;
                 topk = (uint32_t)((realCubes * eff_pct + 99u) / 100u);
@@ -1045,8 +1342,11 @@ int main(int argc, const char **argv) {
                 fflush(stdout);
             }
             const double t_step0 = h3_now_sec();
+            const H3VmCounters vm0 = h3_vm_counters();
             double sum_dma_ms = 0.0, sum_attn_ms = 0.0, sum_attn_g = 0.0, sum_attn_a = 0.0, sum_attn_n = 0.0;
             double sum_lin_g = 0.0, sum_lin_a = 0.0, sum_lin_n = 0.0;
+            H3BlockProfile stg = {}; // per-step wall time of every stage inside the blocks
+            double sum_adaln_ms = 0.0;
             uint32_t last_hgpu = H3_NUM_HEADS, last_hane = 0u;
             // V-Cycle Multigrid per-step state (active on full-res non-taylor-skip steps when merge_pct > 0)
             const int step_mg = (merge_pct > 0u && !step_coarse && !step_taylor_skip && NV >= 512u);
@@ -1054,15 +1354,36 @@ int main(int argc, const char **argv) {
             id<MTLIOCommandBuffer> dmaCb   = enqueue_block_dma(ioQueue, ioFile, ring[0], hdr.off_blocks, hdr.block_stride);
             id<MTLIOCommandBuffer> btDmaCb = use_holo ? enqueue_block_dma(ioQueue, btIoFile, btRing[0], btHdr.off_blocks, btHdr.block_stride) : nil;
 
-            for (uint32_t l = 0; l < hdr.logical_layers; ++l) {
-                int slot = (int)(l & 1u);
+            const int frzMode = !freeze_on ? 0 : ((step == 0u || ((freeze_mask >> step) & 1u)) ? 1 : 2);
+            // The same rows on this step's grid (only the picture rows before them, and a start frame's own rows, change in number)
+            const uint32_t frzFromS = freeze_opt == 1 ? validS - fullL.num_ref_rows : NV + N_audio;
+            const uint32_t frzLiveS = ((frzFromS + 63u) / 64u) * 64u;
+            const size_t   frzBytesS = (size_t)(validS - frzFromS) * 2u * H3_NUM_HEADS * 128u * 2u;
+            id<MTLIOCommandBuffer> kvCb = nil;
+            if (frzMode == 2) {
+                if (!kvFile) {
+                    NSError *kvErr = nil;
+                    kvFile = [dev newIOFileHandleWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:kvPath]] error:&kvErr];
+                    if (!kvFile) { fprintf(stderr, "FATAL: cannot stream %s\n", kvPath); unlink(kvPath); return 1; }
+                }
+                kvCb = enqueue_block_dma(ioQueue, kvFile, kvRing[0], 0ull, frzBytesS);
+            }
+
+            for (uint32_t li = 0; li < nKeep; ++li) {   // li = position in the run, l = block number in the model
+                const uint32_t l = keepL[li];
+                int slot = (int)(li & 1u);
                 uint32_t phys_cur = l % hdr.num_layers;
                 double td0 = h3_now_sec();
                 [dmaCb waitUntilCompleted];
                 if (btDmaCb) [btDmaCb waitUntilCompleted];
-                if (l > 0u) sum_dma_ms += (h3_now_sec() - td0) * 1e3;
-                if (l + 1u < hdr.logical_layers) {
-                    uint32_t phys_next = (l + 1u) % hdr.num_layers;
+                if (kvCb) {
+                    [kvCb waitUntilCompleted];
+                    if (kvCb.status != MTLIOStatusComplete) { fprintf(stderr, "FATAL: reading back the frozen rows failed at block %u\n", l); unlink(kvPath); return 1; }
+                    kvCb = (li + 1u < nKeep) ? enqueue_block_dma(ioQueue, kvFile, kvRing[slot ^ 1], (uint64_t)(li + 1u) * frzBytesS, frzBytesS) : nil;
+                }
+                if (li > 0u) sum_dma_ms += (h3_now_sec() - td0) * 1e3;
+                if (li + 1u < nKeep) {
+                    uint32_t phys_next = keepL[li + 1u] % hdr.num_layers;
                     dmaCb = enqueue_block_dma(ioQueue, ioFile, ring[slot ^ 1],
                                               hdr.off_blocks + (uint64_t)phys_next * hdr.block_stride,
                                               hdr.block_stride);
@@ -1076,6 +1397,14 @@ int main(int argc, const char **argv) {
                 }
 
                 H3BlockWeights bw = bind_ring_slot(ring[slot], &L, hdr.adaln_rank, hdr.quant_type);
+                // Ref2VA modulation tables, for every row or (below) for the conditioning rows only
+                H3AdaLnChebBlock graft_adaln = bw.adaln;
+                uint8_t *gq = NULL, *gs = NULL, *gb = NULL;
+                const int grafted = h3_graft_tables(&graft, phys_cur, &gq, &gs, &gb);
+                if (grafted) {
+                    graft_adaln.B_q8 = (int8_t *)gq; graft_adaln.B_scale = (__fp16 *)gs; graft_adaln.bias = (__fp16 *)gb;
+                    if (!graft.refs_only) bw.adaln = graft_adaln;
+                }
                 if (use_holo && phys_cur < 64u) {
                     bw.holo = (H3HoloBlockWeights){
                         btRing[slot],
@@ -1083,6 +1412,7 @@ int main(int argc, const char **argv) {
                         (uint32_t)btHdr.layer_rank[phys_cur] * 4u
                     };
                 }
+                const double t_ad0 = h3_now_sec();
                 if (adaptive_hires && N_kf > 0u) {
                     h3_adaln_eval_block_penta(&te, &basis, &bw.adaln, t_v, t_a, t_bg, t_kf, (__fp16 *)bufMod.contents);
                 } else if (adaptive_hires || N_kf > 0u) {
@@ -1090,17 +1420,30 @@ int main(int argc, const char **argv) {
                 } else {
                     h3_adaln_eval_block_dual(&te, &basis, &bw.adaln, t_v, t_a, (__fp16 *)bufMod.contents);
                 }
+                sum_adaln_ms += (h3_now_sec() - t_ad0) * 1e3;
 
                 if (step_record_tc) {
-                    if (l == 8u) h3_taylor_snapshot_b7(&tcache, (const float *)bufH.contents, NV);
+                    if (l == tcache.stage_start[0]) h3_taylor_snapshot_b7(&tcache, (const float *)bufH.contents, NV);
                     for (uint32_t st = 0; st < 3u; ++st)
                         if (tcache.stage_end[st] <= reuse_end && l == tcache.stage_start[st])
                             memcpy(hStageSnap, bufH.contents, (size_t)S * H3_HIDDEN_SIZE * 4u);
                 }
 
+                if (grafted && graft.refs_only && N_kf > 0u) {
+                    if (adaptive_hires) h3_adaln_eval_block_penta(&te, &basis, &graft_adaln, t_v, t_a, t_bg, t_kf, graft_mod);
+                    else                h3_adaln_eval_block_quad(&te, &basis, &graft_adaln, t_v, t_a, t_slot3, graft_mod);
+                    h3_copy_mod_slot(bufMod.contents, graft_mod, engine.modSlots, engine.modSlots - 1u, H3_HIDDEN_SIZE);
+                }
+
+                if (influence && !step_coarse && !step_small) {
+                    const float *h = (const float *)bufH.contents;
+                    for (uint32_t k = 0; k < infN; ++k)
+                        memcpy(infH + (size_t)k * H3_HIDDEN_SIZE, h + (size_t)(k < infV ? k * 16u : NV + (k - infV)) * H3_HIDDEN_SIZE, H3_HIDDEN_SIZE * 4u);
+                }
+
                 H3BlockProfile bp = {};
                 if (step_taylor_skip && l >= 8u && l <= reuse_end) {
-                    if (l == 8u) {
+                    if (l == tcache.stage_start[0]) {
                         // Active-Set Sparse Token Flow: pick top-p% highest-drift video tokens to run EXACT!
                         if (max_act_vid > 0u) {
                             cur_n_act = h3_taylor_select_active_tokens(&tcache, (const float *)bufH.contents,
@@ -1372,9 +1715,34 @@ int main(int argc, const char **argv) {
                     const uint32_t edge_l = use_ear ? 2u : 6u;
                     uint32_t blk_topk = (l < edge_l || l >= (hdr.logical_layers - edge_l)) ? 0u : topk;
                     engine.debugCheckStages = (debug_layers && l >= 42u) ? YES : NO;
+                    engine.frozenMode = frzMode;
+                    engine.frozenFrom = frzFromS;
+                    engine.frozenKV   = frzMode ? kvRing[slot] : nil;
                     bp = [engine runBlock:&bw hiddenStates:bufH adalnModBuf:bufMod adalnIdx:bufIdx
                                   ropeCos:bufCos ropeSin:bufSin
-                                   seqLen:S validSeqLen:validS pinStartCube:pinStartCube sparseTopK:blk_topk useSummaryKV:(use_ear && blk_topk > 0u) applyHadamard:(hdr.apply_hadamard != 0u)];
+                                   seqLen:(frzMode == 2 ? frzLiveS : S) validSeqLen:validS pinStartCube:pinStartCube sparseTopK:blk_topk useSummaryKV:(use_ear && blk_topk > 0u) applyHadamard:(hdr.apply_hadamard != 0u)];
+                    engine.frozenMode = 0;
+                    if (frzMode == 1) {
+                        const uint8_t *src = (const uint8_t *)kvRing[slot].contents;
+                        size_t done = 0;
+                        while (done < frzBytesS) {
+                            const ssize_t n = pwrite(kvFd, src + done, frzBytesS - done, (off_t)((uint64_t)li * frzBytesS + done));
+                            if (n <= 0) { fprintf(stderr, "FATAL: writing the frozen rows failed (disk full?)\n"); unlink(kvPath); return 1; }
+                            done += (size_t)n;
+                        }
+                    }
+                }
+                if (influence && !step_coarse && !step_small) {
+                    const float *h = (const float *)bufH.contents;
+                    double acc[2] = { 0.0, 0.0 };
+                    for (uint32_t k = 0; k < infN; ++k) {
+                        const float *a = infH + (size_t)k * H3_HIDDEN_SIZE, *b = h + (size_t)(k < infV ? k * 16u : NV + (k - infV)) * H3_HIDDEN_SIZE;
+                        double ab = 0.0, aa = 0.0, bb = 0.0;
+                        for (uint32_t d = 0; d < H3_HIDDEN_SIZE; ++d) { ab += (double)a[d] * b[d]; aa += (double)a[d] * a[d]; bb += (double)b[d] * b[d]; }
+                        acc[k < infV ? 0 : 1] += 1.0 - ab / sqrt(aa * bb + 1e-30);
+                    }
+                    acc[0] /= infV; acc[1] /= (N_audio > 0u ? N_audio : 1u);
+                    for (int j = 0; j < 2; ++j) { infSum[l][j] += acc[j] / steps; if (acc[j] > infMax[l][j]) infMax[l][j] = acc[j]; }
                 }
                 sum_attn_ms += bp.ms_attn;
                 sum_attn_g  += bp.ms_attn_gpu;
@@ -1383,6 +1751,9 @@ int main(int argc, const char **argv) {
                 sum_lin_g   += bp.ms_lin_gpu;
                 sum_lin_a   += bp.ms_lin_amx;
                 sum_lin_n   += bp.ms_lin_ane;
+                stg.ms_norm1 += bp.ms_norm1; stg.ms_qkv      += bp.ms_qkv;      stg.ms_rope_pool += bp.ms_rope_pool;
+                stg.ms_norm2 += bp.ms_norm2; stg.ms_out_proj += bp.ms_out_proj; stg.ms_nope_scout += bp.ms_nope_scout;
+                stg.ms_ffn_swiglu += bp.ms_ffn_swiglu; stg.ms_total += bp.ms_total;
                 last_hgpu    = bp.attn_gpu_heads;
                 last_hane    = bp.attn_ane_heads;
 
@@ -1419,8 +1790,17 @@ int main(int argc, const char **argv) {
 
                 if (step_record_tc) {
                     for (uint32_t st = 0; st < 3u; ++st)
-                        if (tcache.stage_end[st] <= reuse_end && l == tcache.stage_end[st])
+                        if (tcache.stage_end[st] <= reuse_end && l == tcache.stage_end[st]) {
+                            if (reuse_mask) {
+                                float dv[3], da[3];
+                                h3_taylor_stage_drift(&tcache, st, hStageSnap, (const float *)bufH.contents, 0u, NV, sched.u_knots[step], dv);
+                                h3_taylor_stage_drift(&tcache, st, hStageSnap, (const float *)bufH.contents, NV, validS, sched.u_knots[step], da);
+                                if (dv[0] >= 0.0f)
+                                    printf("       reuse check step %u layers %u-%u: copy off by %.3f, line %.3f (other rows %.3f), size %.2f\n", step + 1u,
+                                           tcache.stage_start[st], tcache.stage_end[st], dv[0], dv[1], da[0], dv[2]);
+                            }
                             h3_taylor_record_stage(&tcache, st, hStageSnap, (const float *)bufH.contents);
+                        }
                 }
             }
             if (step_record_tc) h3_taylor_advance_step(&tcache, sched.u_knots[step]);
@@ -1497,14 +1877,44 @@ int main(int argc, const char **argv) {
             const float ratio_v  = (sig_v  > 1e-8f) ? (sig_v_next  / sig_v)  : 0.0f;
             const float ratio_bg = (sig_bg > 1e-8f) ? (sig_bg_next / sig_bg) : 0.0f;
             const float ratio_a  = (sig_a  > 1e-8f) ? (sig_a_next  / sig_a)  : 0.0f;
-            const int use_ab2_v  = (ode_beta > 1e-6f && step > 0u && !step_coarse && !(coarse_steps > 0u && step == coarse_steps));
+            const int use_ab2_v  = (ode_beta > 1e-6f && step > small_steps && !step_coarse && !(coarse_steps > 0u && step == coarse_steps));
             const int use_ab2_a  = (ode_beta > 1e-6f && step > 0u && !keep_audio);
             const float c_ab2_v  = use_ab2_v ? (ode_beta * h3_if_ab2_u_coeff(sched.u_knots[step], sched.u_knots[step + 1u], sched.u_knots[step - 1u], shift_v)) : 0.0f;
             const float c_ab2_bg = (use_ab2_v && adaptive_hires) ? (ode_beta * h3_if_ab2_u_coeff(sched_bg.u_knots[step], sched_bg.u_knots[step + 1u], sched_bg.u_knots[step - 1u], shift_v)) : 0.0f;
             const float c_ab2_a  = use_ab2_a ? (ode_beta * h3_if_ab2_u_coeff(sched.u_knots[step], sched.u_knots[step + 1u], sched.u_knots[step - 1u], shift_a)) : 0.0f;
 
             float *vid_target = step_coarse ? vid_x_coarse : vid_x_raster;
-            if (step_coarse && step + 1u == coarse_steps) {
+            if (step_small) {
+                // The model's clean picture goes back into the frequencies the small grid holds. Beyond them nothing stands above
+                // the noise yet, so the clean estimate there is 0 and the step only scales the noise down, exactly.
+                // The small picture's own noise level after this step; the same update either way, on its own clock.
+                const float sig_mn = sig_v_next / (sig_v_next + small_r[sg] * (1.0f - sig_v_next));
+                const float q_m = sig_m > 1e-8f ? sig_mn / sig_m : 0.0f;
+                for (uint32_t m = 0; m < NV; ++m) {
+                    const uint32_t r = CurL->morton_to_raster[m];
+                    const float *vm = vel_vid + (size_t)m * H3_VIDEO_PATCH_DIM;
+                    float       *xm = vid_x_small + (size_t)r * H3_VIDEO_PATCH_DIM;
+                    for (uint32_t c = 0; c < H3_VIDEO_PATCH_DIM; ++c) {
+                        const float x0 = xm[c] + sig_m * (vm[c] + proj_out_b[c]);
+                        xm[c] = small_map.m ? q_m * xm[c] + (1.0f - q_m) * x0 : x0;
+                    }
+                }
+                if (small_map.m && step + 1u == small_steps) {
+                    // x = t*s + sig*eps with the noise known exactly: take it out, translate the picture s, put the full-size noise back
+                    float *eps_s = (float *)h3_alloc_aligned(64, (size_t)NV * H3_VIDEO_PATCH_DIM * 4u);
+                    h3_spectral_shrink(vid_eps_raster, eps_s, T_lat, H_patch, W_patch, Hs_patch[sg], Ws_patch[sg], H3_VIDEO_PATCH_DIM, 1.0f);
+                    const float inv_t = 1.0f / (1.0f - sig_mn);
+                    for (size_t i = 0; i < (size_t)NV * H3_VIDEO_PATCH_DIM; ++i) vid_x_small[i] = (vid_x_small[i] - sig_mn * eps_s[i]) * inv_t;
+                    free(eps_s);
+                    h3_spectral_grow_mapped(vid_x_small, vid_x0_full, T_lat, H_patch, W_patch, Hs_patch[sg], Ws_patch[sg], &small_map);
+                    for (size_t i = 0; i < (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM; ++i)
+                        vid_x_raster[i] = (1.0f - sig_v_next) * vid_x0_full[i] + sig_v_next * vid_eps_raster[i];
+                } else if (!small_map.m) {
+                    h3_spectral_grow(vid_x_small, vid_x0_full, T_lat, H_patch, W_patch, Hs_patch[sg], Ws_patch[sg], H3_VIDEO_PATCH_DIM, small_r[sg], 0.15f);
+                    for (size_t i = 0; i < (size_t)fullL.num_video * H3_VIDEO_PATCH_DIM; ++i)
+                        vid_x_raster[i] = ratio_v * vid_x_raster[i] + (1.0f - ratio_v) * vid_x0_full[i];
+                }
+            } else if (step_coarse && step + 1u == coarse_steps) {
                 // Frontier 4: Spectral-Exact 2D DCT-II + Wiener HF Bridge + Raised-Cosine Taper from Coarse -> Full!
                 float *x0_coarse = (float *)malloc((size_t)NV * H3_VIDEO_PATCH_DIM * sizeof(float));
                 for (uint32_t m = 0; m < NV; ++m) {
@@ -1554,8 +1964,10 @@ int main(int argc, const char **argv) {
 
             // Fast 0.3 ms per-step NaN/Inf check so we NEVER silently output black/silent MP4s!
             int step_bad_v = 0, step_bad_a = 0;
-            for (size_t i = 0; i < (size_t)NV * H3_VIDEO_PATCH_DIM; ++i)
+            for (size_t i = 0; i < (size_t)(step_small ? fullL.num_video : NV) * H3_VIDEO_PATCH_DIM; ++i)
                 if (!isfinite(vid_target[i])) step_bad_v++;
+            if (step_small)
+                for (size_t i = 0; i < (size_t)NV * H3_VIDEO_PATCH_DIM; ++i) if (!isfinite(vid_x_small[i])) step_bad_v++;
             for (size_t i = 0; i < (size_t)N_audio * H3_AUDIO_CHANNELS; ++i)
                 if (!isfinite(aud_x[i])) step_bad_a++;
 
@@ -1570,6 +1982,26 @@ int main(int argc, const char **argv) {
                    last_hgpu, H3_NUM_HEADS - last_hgpu - last_hane, last_hane,
                    sum_lin_g * 1e-3, sum_lin_a * 1e-3, sum_lin_n * 1e-3, sum_dma_ms, rss,
                    (step_bad_v + step_bad_a) ? " [NON-FINITE!]" : "");
+            {
+                static uint32_t held_before = 0u;
+                const uint32_t held = engine.aneHeldBlocks;
+                if (held > held_before)
+                    printf("       another program is using the Neural Engine: left out of %u blocks this step\n", held - held_before);
+                held_before = held;
+            }
+            {
+                // Wall seconds per stage. qkv+out+ffn minus the busiest processor's linear time = waiting between slabs.
+                const double linWall = stg.ms_qkv + stg.ms_out_proj + stg.ms_ffn_swiglu;
+                const double linBusy = fmax(sum_lin_g, fmax(sum_lin_a, sum_lin_n));
+                const H3VmCounters vm1 = h3_vm_counters();
+                printf("       memory: read back %.0f MB, compressed %.0f MB, uncompressed %.0f MB, swapped out %.0f MB, swapped in %.0f MB\n",
+                       (vm1.pagein - vm0.pagein) * vm1.page_mb, (vm1.comp - vm0.comp) * vm1.page_mb, (vm1.decomp - vm0.decomp) * vm1.page_mb,
+                       (vm1.swapout - vm0.swapout) * vm1.page_mb, (vm1.swapin - vm0.swapin) * vm1.page_mb);
+                printf("       stages (s): adaln=%.1f norm1=%.1f qkv=%.1f rope=%.1f scout=%.1f attn=%.1f out=%.1f norm2=%.1f ffn=%.1f outside=%.1f | slab wait=%.1f\n",
+                       sum_adaln_ms * 1e-3, stg.ms_norm1 * 1e-3, stg.ms_qkv * 1e-3, stg.ms_rope_pool * 1e-3, stg.ms_nope_scout * 1e-3,
+                       sum_attn_ms * 1e-3, stg.ms_out_proj * 1e-3, stg.ms_norm2 * 1e-3, stg.ms_ffn_swiglu * 1e-3,
+                       step_sec - (stg.ms_total + sum_adaln_ms) * 1e-3, (linWall - linBusy) * 1e-3);
+            }
             fflush(stdout);
             if (step_bad_v > 0 || step_bad_a > 0) {
                 fprintf(stderr, "FATAL [h3_t6000]: Non-finite latents at step %u (bad_v=%d bad_a=%d)! Aborting before decode.\n",
@@ -1577,6 +2009,15 @@ int main(int argc, const char **argv) {
                 return 2;
             }
         }
+
+        if (influence) {
+            printf("Block influence (1 - cosine, x1000): block video-mean video-max audio-mean audio-max\n");
+            for (uint32_t li = 0; li < nKeep; ++li)
+                printf("  influence %2u %7.2f %7.2f %7.2f %7.2f\n", keepL[li], 1e3 * infSum[keepL[li]][0], 1e3 * infMax[keepL[li]][0], 1e3 * infSum[keepL[li]][1], 1e3 * infMax[keepL[li]][1]);
+            free(infH);
+        }
+
+        if (kvFd >= 0) { kvFile = nil; close(kvFd); unlink(kvPath); }
 
         // 7. Unpatchify video [T_lat*H_p*W_p, 24*1*2*2] -> [1, 24, T_lat, H_lat, W_lat] & save!
         if (out_vid) {
@@ -1644,9 +2085,10 @@ int main(int argc, const char **argv) {
 
         free(mg_delta); free(mg_grp_of); free(mg_merged_q); free(mg_merged_p);
         free(hStageSnap); free(act_idx); free(act_mask); h3_taylor_cache_free(&tcache);
-        h3_layout_free(&fullL); h3_layout_free(&coarseL);
-        free(vid_eps_raster); free(vid_x_raster); free(vid_x_coarse); free(aud_x);
+        h3_layout_free(&fullL); h3_layout_free(&coarseL); for (uint32_t g = 0; g < num_small; ++g) h3_layout_free(&smallL[g]); h3_small_map_free(&small_map);
+        free(vid_eps_raster); free(vid_x_raster); free(vid_x_coarse); free(vid_x_small); free(vid_x0_full); for (uint32_t g = 0; g < num_small; ++g) free(kf_hidden_small[g]); free(aud_x);
         free(vid_D_prev); free(aud_D_prev); free(vid_is_bg); free(norm_out_vr); free(kf_lat); free(kf_hidden);
+        h3_refs_free(&refs); h3_graft_free(&graft); free(graft_mod);
         free(vid_morton_in); free(proj_tmp); free(vel_vid); free(vel_aud);
         free(text_embeds); free(gbuf);
     }

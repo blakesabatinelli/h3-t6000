@@ -81,6 +81,7 @@ typedef struct {
 
 - (void)setHoloSgnBits:(const uint32_t *)sgnBits;
 - (void)prepareMultigridAneForSeq:(uint32_t)mgSeqLen; // Optional lockstep ANE slots for V-Cycle compressed S!
+- (BOOL)makeResident:(NSArray *)extra; // hold the engine's buffers and `extra` resident on the queue (macOS 15+)
 
 @property (nonatomic, readonly) BOOL aneActive;
 @property (nonatomic, readonly) BOOL holoActive;
@@ -92,6 +93,14 @@ typedef struct {
 @property (nonatomic) uint32_t promptKeyEnd;     // Exclusive key index for annealed prompt-key logit gain
 @property (nonatomic) uint32_t promptQueryEnd;   // Apply prompt logit gain only on video queries (< promptQueryEnd)
 @property (nonatomic) float    promptLogitGain;  // Natural logit bias on prompt keys (0.0 = off)
+// Frozen conditioning rows: rows [frozenFrom, validSeqLen) keep the keys and values they had in an earlier step.
+//   frozenMode 1 = record them into frozenKV, 2 = take them from frozenKV; then only rows below seqLen are computed, and
+//   the caller passes seqLen = live rows (multiple of 64) with validSeqLen still the full count. 0 = off.
+//   frozenKV: K then V, each [56 heads][frozen rows][128] half.
+@property (nonatomic) int      frozenMode;
+@property (nonatomic, readonly) uint32_t aneHeldBlocks;   // blocks that left the ANE out because another program had it
+@property (nonatomic) uint32_t frozenFrom;
+@property (nonatomic, strong) id<MTLBuffer> frozenKV;
 
 // Execute one complete MiniMaxH3TransformerBlock over packed sequence H[seq_len, 5376] (in-place)
 //   sparse_topk == 0  -> exact dense FlashAttention-2

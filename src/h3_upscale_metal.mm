@@ -33,6 +33,102 @@ struct SpanResizeParamsHost {
     uint32_t has_prev;
 };
 
+// ============================================================================
+// Tone restore + light sharpen (CPU, a few ms a frame)
+//   SPAN darkens what it is given: a flat 20% gray comes back 18.5%, and shadows lose proportionally more. On
+//   real clips one pass cost 8% of the brightness and two passes 16-21%. This keeps SPAN's detail and takes the
+//   broad brightness and color (16 px cells of the output) from the input frame, then adds a mild unsharp mask.
+// ============================================================================
+#ifndef H3_PARALLEL_ROWS
+#define H3_PARALLEL_ROWS(n, ...) dispatch_apply((size_t)(n), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r_) { const int r = (int)r_; __VA_ARGS__ })
+#endif
+
+struct AreaSpan { int first; std::vector<float> w; };
+
+static std::vector<AreaSpan> area_spans(int src, int dst) { // exact area average, src samples -> dst cells
+    std::vector<AreaSpan> v((size_t)dst);
+    for (int i = 0; i < dst; ++i) {
+        const double a = (double)i * src / dst, b = (double)(i + 1) * src / dst;
+        const int j0 = (int)floor(a), j1 = (int)fmin(ceil(b), (double)src);
+        v[(size_t)i].first = j0;
+        for (int j = j0; j < j1; ++j) v[(size_t)i].w.push_back((float)((fmin(b, j + 1.0) - fmax(a, (double)j)) / (b - a)));
+    }
+    return v;
+}
+
+static void cell_means(const uint8_t *img, int w, const std::vector<AreaSpan> &sx, const std::vector<AreaSpan> &sy, float *out) {
+    const int gw = (int)sx.size(), gh = (int)sy.size();
+    const AreaSpan *px = sx.data(), *py = sy.data();
+    H3_PARALLEL_ROWS(gh, {
+        float *o = out + (size_t)r * gw * 3;
+        memset(o, 0, (size_t)gw * 3 * sizeof(float));
+        for (size_t j = 0; j < py[r].w.size(); ++j) {
+            const uint8_t *row = img + ((size_t)py[r].first + j) * w * 3;
+            for (int gx = 0; gx < gw; ++gx)
+                for (size_t i = 0; i < px[gx].w.size(); ++i) {
+                    const float wt = py[r].w[j] * px[gx].w[i];
+                    const uint8_t *p = row + ((size_t)px[gx].first + i) * 3;
+                    o[gx * 3] += wt * p[0]; o[gx * 3 + 1] += wt * p[1]; o[gx * 3 + 2] += wt * p[2];
+                }
+        }
+    });
+}
+
+struct ToneFix {
+    int iw, ih, ow, oh, gw, gh;
+    float sharp;
+    std::vector<AreaSpan> inX, inY, outX, outY;
+    std::vector<float> gIn, gOut, blur;
+    ToneFix(int iw_, int ih_, int ow_, int oh_, float sharp_)
+        : iw(iw_), ih(ih_), ow(ow_), oh(oh_), gw(ow_ / 16), gh(oh_ / 16), sharp(sharp_),
+          inX(area_spans(iw_, gw)), inY(area_spans(ih_, gh)), outX(area_spans(ow_, gw)), outY(area_spans(oh_, gh)),
+          gIn((size_t)gw * gh * 3), gOut((size_t)gw * gh * 3), blur((size_t)ow_ * oh_ * 3) {}
+
+    void apply(const uint8_t *in, uint8_t *out) {
+        cell_means(in, iw, inX, inY, gIn.data());
+        cell_means(out, ow, outX, outY, gOut.data());
+        for (size_t i = 0; i < gIn.size(); ++i) gIn[i] -= gOut[i]; // what SPAN took away, per cell
+        static const float k[4] = { 0.3990503f, 0.2420362f, 0.0540056f, 0.0044330f }; // gaussian, sigma 1
+        const int W = ow, H = oh, GW = gw, GH = gh;
+        const float amt = sharp;
+        float *bl = blur.data();
+        const float *d = gIn.data();
+        H3_PARALLEL_ROWS(H, { // horizontal blur
+            const uint8_t *s = out + (size_t)r * W * 3;
+            float *t = bl + (size_t)r * W * 3;
+            for (int x = 0; x < W; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    float a = k[0] * s[x * 3 + c];
+                    for (int j = 1; j < 4; ++j) a += k[j] * (s[(x - j < 0 ? 0 : x - j) * 3 + c] + s[(x + j >= W ? W - 1 : x + j) * 3 + c]);
+                    t[x * 3 + c] = a;
+                }
+        });
+        H3_PARALLEL_ROWS(H, { // vertical blur, tone, sharpen
+            uint8_t *s = out + (size_t)r * W * 3;
+            const float gy = ((float)r + 0.5f) * GH / H - 0.5f;
+            const int y0 = (int)floorf(gy);
+            const float fy = gy - (float)y0;
+            const float *d0 = d + (size_t)(y0 < 0 ? 0 : y0) * GW * 3;
+            const float *d1 = d + (size_t)(y0 + 1 >= GH ? GH - 1 : y0 + 1) * GW * 3;
+            for (int x = 0; x < W; ++x) {
+                const float gx = ((float)x + 0.5f) * GW / W - 0.5f;
+                const int x0 = (int)floorf(gx);
+                const float fx = gx - (float)x0;
+                const int a0 = (x0 < 0 ? 0 : x0) * 3, a1 = (x0 + 1 >= GW ? GW - 1 : x0 + 1) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    const size_t o = (size_t)x * 3 + c;
+                    float b = k[0] * bl[(size_t)r * W * 3 + o];
+                    for (int j = 1; j < 4; ++j)
+                        b += k[j] * (bl[(size_t)(r - j < 0 ? 0 : r - j) * W * 3 + o] + bl[(size_t)(r + j >= H ? H - 1 : r + j) * W * 3 + o]);
+                    const float dt = (1.0f - fy) * ((1.0f - fx) * d0[a0 + c] + fx * d0[a1 + c]) + fy * ((1.0f - fx) * d1[a0 + c] + fx * d1[a1 + c]);
+                    float v = (float)s[o] + dt + amt * ((float)s[o] - b);
+                    s[o] = (uint8_t)(v <= 0.0f ? 0.0f : (v >= 255.0f ? 255.0f : v + 0.5f));
+                }
+            }
+        });
+    }
+};
+
 static double now_sec(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (!tb.denom) mach_timebase_info(&tb);
@@ -91,6 +187,9 @@ int main(int argc, const char **argv) {
         const char *mode      = "1080p";
         uint32_t in_w = 0, in_h = 0, num_frames = 0;
         float temporal_stab = 0.15f;
+        int   passes_opt = 0;       // 0 = auto
+        float sharpen = 0.5f;       // unsharp amount after the tone restore
+        int   tone_fix = 1;         // --no-tone-fix restores the old output
 
         for (int i = 3; i < argc; ++i) {
             if      (strcmp(argv[i], "--in-rgb") == 0   && i + 1 < argc) in_path    = argv[++i];
@@ -100,6 +199,9 @@ int main(int argc, const char **argv) {
             else if (strcmp(argv[i], "--frames") == 0   && i + 1 < argc) num_frames = (uint32_t)atoi(argv[++i]);
             else if (strcmp(argv[i], "--mode") == 0     && i + 1 < argc) mode       = argv[++i];
             else if (strcmp(argv[i], "--temporal") == 0 && i + 1 < argc) temporal_stab = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--passes") == 0  && i + 1 < argc) passes_opt = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--sharpen") == 0 && i + 1 < argc) sharpen    = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--no-tone-fix") == 0)             tone_fix   = 0;
         }
         if (!in_path || !out_path || !in_w || !in_h || !num_frames) {
             fprintf(stderr, "FATAL [h3_upscale]: missing required --in-rgb/--out-rgb/--width/--height/--frames\n");
@@ -108,7 +210,11 @@ int main(int argc, const char **argv) {
 
         uint32_t out_h = in_h, out_w = in_w;
         target_dims(in_h, in_w, mode, &out_h, &out_w);
-        const uint32_t passes = (fmax((double)out_h / in_h, (double)out_w / in_w) > 2.25) ? 2u : 1u;
+        // One 2x pass up to 3x total. 384p -> 1080p is 2.81x: a second pass is 80% of the work, and on six film
+        // keyframes with known 1672 px originals it landed further from the original than one pass plus a resize.
+        const uint32_t passes = (passes_opt == 1 || passes_opt == 2) ? (uint32_t)passes_opt
+                              : ((fmax((double)out_h / in_h, (double)out_w / in_w) > 3.0) ? 2u : 1u);
+        ToneFix tone((int)in_w, (int)in_h, (int)out_w, (int)out_h, sharpen);
         const double t0 = now_sec();
 
         // 1. Parse safetensors header & load tensors in FP32
@@ -397,6 +503,7 @@ int main(int argc, const char **argv) {
             [cb commit];
             [cb waitUntilCompleted];
 
+            if (tone_fix) tone.apply((const uint8_t *)bufInU8.contents, (uint8_t *)bufOutU8.contents);
             if (fwrite(bufOutU8.contents, 1, out_frame_bytes, fout) != out_frame_bytes) {
                 fprintf(stderr, "FATAL [h3_upscale]: short write at frame %u\n", f);
                 return 1;
