@@ -1,0 +1,30 @@
+# A layer of the Qwen 3.5 to 3.8 language models with linear attention: a small memory goes from word to word instead of a look back.
+program qwen35_linear
+
+size    row, chan 5120, key 16, head 48, d 128, near 4, unit 17408
+input   x[row, chan] exact
+weight  Q K [chan, key, d] spun     V Z [chan, head, d] spun    O [head, d, chan] spun
+weight  A B [chan, head] spun       al ab [head]                no [d]
+weight  cq ck [key, d, near]        cv [head, d, near]
+weight  G U [chan, unit] spun       D [unit, chan] spun
+weight  n1 n2 [chan]
+
+h = rms(x) * n1
+
+each key:
+    q = rms(silu(last(h @ Q, cq)))
+    k = rms(silu(last(h @ K, ck)))
+    each head of key:
+        v = silu(last(h @ V, cv))
+        o = carry(q, k, v, exp(-exp(al) * softplus(h @ A + ab)), sigmoid(h @ B))
+        a += rms(o) * no * silu(h @ Z) @ O
+
+x += a
+h = rms(x) * n2
+
+each unit:
+    f += silu(h @ G) * (h @ U) @ D
+
+x += f
+
+output  x

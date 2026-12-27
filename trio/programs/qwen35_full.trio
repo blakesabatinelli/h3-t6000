@@ -1,0 +1,27 @@
+# A layer of the Qwen 3.5 to 3.8 language models that looks back at every earlier word; every fourth one does.
+program qwen35_full
+
+size    row, chan 5120, pair 4, head 24, d 256, unit 17408, turned 64
+input   x[row, chan] exact, cos[row, turned], sin[row, turned]
+weight  Q Z [chan, head, d] spun    K V [chan, pair, d] spun    O [head, d, chan] spun
+weight  G U [chan, unit] spun       D [unit, chan] spun
+weight  n1 n2 [chan]                nq nk [d]
+
+h = rms(x) * n1
+
+each pair:
+    k = turn(rms(h @ K) * nk, cos, sin)
+    v = h @ V
+    each head of pair:
+        q = turn(rms(h @ Q) * nq, cos, sin)
+        a += look(q, k, v, earlier) * sigmoid(h @ Z) @ O
+
+x += a
+h = rms(x) * n2
+
+each unit:
+    f += silu(h @ G) * (h @ U) @ D
+
+x += f
+
+output  x

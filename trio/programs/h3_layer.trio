@@ -1,0 +1,26 @@
+# One layer of the MiniMax-H3 video model.
+program h3_layer
+
+size    row, chan 5376, head 56, d 128, unit 14336, turned 96, part 6, kind 3
+input   x[row, chan] exact, tag[row] index, mod[part, kind, chan], cos[row, turned], sin[row, turned]
+weight  Q K V [chan, head, d]   O [head, d, chan]
+weight  G U [chan, unit]        D [unit, chan]
+weight  n1 n2 [chan]            nq nk [d]
+
+h = rms(x) * n1 * (1 + mod[1, tag]) + mod[0, tag]
+
+each head:
+    q = turn(rms(h @ Q) * nq, cos, sin)
+    k = turn(rms(h @ K) * nk, cos, sin)
+    v = h @ V
+    a += look(q, k, v) @ O
+
+x += mod[2, tag] * a
+h = rms(x) * n2 * (1 + mod[4, tag]) + mod[3, tag]
+
+each unit:
+    f += silu(h @ G) * (h @ U) @ D
+
+x += mod[5, tag] * f
+
+output  x

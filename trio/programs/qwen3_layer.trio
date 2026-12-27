@@ -1,0 +1,27 @@
+# One layer of a Qwen3 language model.
+program qwen3_layer
+
+size    row, chan 4096, pair 8, head 32, d 128, unit 12288, turned 128
+input   x[row, chan] exact, cos[row, turned], sin[row, turned]
+weight  Q [chan, head, d]   K V [chan, pair, d]   O [head, d, chan]
+weight  G U [chan, unit]    D [unit, chan]
+weight  n1 n2 [chan]        nq nk [d]
+
+h = rms(x) * n1
+
+each pair:
+    k = turn(rms(h @ K) * nk, cos, sin)
+    v = h @ V
+    each head of pair:
+        q = turn(rms(h @ Q) * nq, cos, sin)
+        a += look(q, k, v, earlier) @ O
+
+x += a
+h = rms(x) * n2
+
+each unit:
+    f += silu(h @ G) * (h @ U) @ D
+
+x += f
+
+output  x

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Language models on the GPU, the CPU's matrix unit and the Neural Engine of this Mac, used like llama.cpp.
+#   ./llm chat  mlx-community/Qwen3-8B-4bit
+#   ./llm code  mlx-community/Qwen3-8B-4bit            OpenCode with it, in the folder you are in
+#   ./llm serve mlx-community/Qwen3-8B-4bit            for other programs: http://127.0.0.1:8080/v1
+#   ./llm ask   mlx-community/Qwen3-8B-4bit --text FILE "question"
+#   ./llm bench mlx-community/Qwen3-8B-4bit
+# A model that is not on this Mac yet is downloaded from Hugging Face the first time.
+here="$(cd "$(dirname "$0")" && pwd)"
+command -v uv >/dev/null 2>&1 || { echo "Missing: uv"; exit 1; }
+if [ "${1:-}" = code ]; then
+  shift; export TRIO_PATH="$PATH" TRIO_VENV="${VIRTUAL_ENV:-}"               # OpenCode gets them back as they were, not uv's
+  exec uv run -q --no-project --python 3.12 python "$here/opencode.py" "$@"
+fi
+exec uv run -q --no-project --python 3.12 --with numpy --with 'mlx-lm==0.32.2' python "$here/llm.py" "$@"
