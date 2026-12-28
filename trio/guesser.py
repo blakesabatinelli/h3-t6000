@@ -7,12 +7,13 @@ only used if the model says so, so the answers are the model's own.
 
 If teach.py has taught it, it also sees how far the model was after some of its layers (looks). There a model thinks of more than the very next word.
 """
-import dataclasses, json, os
+import dataclasses, json, os, sys
 
 import mlx.core as mx
 import mlx.nn as nn
 
 KNOWN = {5120: "mlx-community/Qwen3.8-27B-MTP-4bit"}                     # by the width of the model: 239 MB for all models made from Qwen3.8 27B
+MADE_FROM_IT = ("loyal", "qwen3.8")                                      # what the names of such models have in them. Others may be just as wide
 
 
 class Guesser(nn.Module):
@@ -60,10 +61,35 @@ def folder(name, fetch=True):
         return name
     from huggingface_hub import snapshot_download
     try:
-        return snapshot_download(name, allow_patterns=["config.json", "model.safetensors"], local_files_only=not fetch)
+        path = snapshot_download(name, allow_patterns=["config.json", "model.safetensors"], local_files_only=not fetch)
     except Exception:
         if fetch:
             raise
+        return None
+    return path if os.path.exists(os.path.join(path, "model.safetensors")) else None
+
+
+def find(name, width, model, say):
+    """the folder of the guesser for a model that is so wide and lies in the folder model, or None. name: what somebody asked for. Without that it is the one that
+    belongs to the model, and if it is not on this Mac, it is downloaded for models that are surely made from the one it was trained with"""
+    asked, name = name, name or KNOWN.get(width)
+    path = name and folder(name, False)
+    if path or not name:
+        return path
+    if not asked and not any(p in (model or "").lower() for p in MADE_FROM_IT):
+        say(f"a small layer that guesses words could make this model write faster: --guesser {name} downloads it, 239 MB")
+        return None
+    say(f"downloads the small layer that guesses the next words, only this once: {name}, 239 MB")
+    why = ""
+    try:
+        path = folder(name)
+    except Exception as e:
+        if asked:
+            raise
+        why = f": {type(e).__name__}"
+    if not path:
+        say(f"that did not work, so this model writes slower for now{why}")
+    return path
 
 
 TAUGHT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build", "guesser")
@@ -83,16 +109,14 @@ def mark(folder):
 
 
 def load(model, name=None, say=lambda s: None, folder_=None, old=False):
-    """the guesser for a loaded mlx_lm model, or None if there is none that fits. It is only downloaded if somebody asks for it by name. folder_: where the
-    model is: if the guesser went to school with this very model (teach.py), that one. old: not that one"""
-    args, asked = getattr(getattr(model, "language_model", model), "args", None), name
-    name = name or KNOWN.get(getattr(args, "hidden_size", 0))
-    if not name or not hasattr(args, "full_attention_interval"):
+    """the guesser for a loaded mlx_lm model, or None if there is none that fits. name: another one, or "none". folder_: where the model is: if the guesser went
+    to school with this very model (teach.py), that one. old: not that one"""
+    args = getattr(getattr(model, "language_model", model), "args", None)
+    if name == "none" or not hasattr(args, "full_attention_interval"):
         return None
     from mlx_lm.models.qwen3_5 import TextModelArgs
-    path = folder(name, bool(asked))
-    if not path or not os.path.exists(os.path.join(path, "model.safetensors")):
-        say(f"a small layer that guesses words would make this model write faster: --guesser {name} downloads it, 239 MB")
+    path = find(name, args.hidden_size, folder_, say)
+    if not path:
         return None
     config = json.load(open(os.path.join(path, "config.json")))
     mine = TextModelArgs.from_dict(config.get("text_config", config))
@@ -111,3 +135,12 @@ def load(model, name=None, say=lambda s: None, folder_=None, old=False):
         g.look(json.loads(about["looks"]), (look["mean"], look["far"]), look["seen"], look["told"])
     mx.eval(g.parameters())
     return g
+
+
+if __name__ == "__main__":                                               # guesser.py MODEL: afterwards the model and its guesser are on this Mac, so that no test measures a download
+    from mlx_lm.utils import _download
+    path = sys.argv[1] if os.path.isdir(sys.argv[1]) else str(_download(sys.argv[1]))
+    text = json.load(open(os.path.join(path, "config.json")))
+    text = text.get("text_config", text)
+    if "qwen3_5" in str(text.get("model_type")):
+        find(None, text.get("hidden_size"), path, lambda s: print(f"  {s}", flush=True))

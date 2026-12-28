@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # How much faster is Trio than mlx_lm as it is, on this Mac, right now? The same two questions, a short one and one about 6,000 tokens of text,
 # in turns: MLX, Trio, Trio, MLX. About 8 minutes. Close the chat and OpenCode before, and other large programs. Not right after a start: then macOS
-# needs the memory itself for some minutes.
+# needs the memory itself for some minutes. The first time it downloads the model, 8.4 GB for Loyal 6GB, and the small layer that guesses words, 0.2 GB.
 #
 #   ./run_stock.sh                      LoyalAI's 27B model for the Mac
 #   ./run_stock.sh MODEL
@@ -9,7 +9,7 @@
 #   TOKENS=20000 ./run_stock.sh         a longer text, as in a long talk with OpenCode; about 20 minutes
 . "$(dirname "$0")/test/common.sh"
 MODEL=${1:-netprojects/Loyal-6GB-MLX}
-results "$(basename "$MODEL")"; alone; library; machine
+results "$(basename "$MODEL")"; alone; library; machine; here "$MODEL"
 [ "$2" = trio ] || rm -f "$OUT"/stock_*.json
 : > "$OUT/stock.txt"
 export PIECE=2048

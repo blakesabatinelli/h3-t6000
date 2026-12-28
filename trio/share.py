@@ -24,7 +24,20 @@ KINDS = ("z", "q", "out", "up", "down")                                  # whose
 LOST, WAITED = (INPUTS + SLOTS) * 32, (INPUTS + SLOTS + 1) * 32          # in what the GPU writes: a product that was not done in time; how often it looked, for every product
 # how many of a matrix's blocks of 32 outputs the processor computes, up to so many rows: a part of what the matrices with the same input have together
 TAKE = five.measured("share", [[1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0], [4, 0.234, 0.125, 0, 0.14, 0.15], [12, 0.225, 0.112, 0.131, 0.165, 0.15]])
-THREADS = int(os.environ.get("TRIO_THREADS") or five.measured("threads", 6))
+
+
+def fast_cores():
+    """how many this Mac has. The others would only keep them waiting"""
+    n, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    try:
+        ctypes.CDLL(None).sysctlbyname(b"hw.perflevel0.physicalcpu", ctypes.byref(n), ctypes.byref(size), None, ctypes.c_size_t(0))
+    except AttributeError:
+        pass
+    return n.value or 8
+
+
+# 6 were the best with 8 fast cores; one is for whoever tells the GPU what to do. run_fast.sh finds out what is best on this Mac
+THREADS = int(os.environ.get("TRIO_THREADS") or five.measured("threads", max(2, min(6, fast_cores() - 1))))
 
 HEAD = """
 #pragma METAL internals : enable

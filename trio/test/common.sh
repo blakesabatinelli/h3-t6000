@@ -3,7 +3,7 @@ set -o pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 command -v uv >/dev/null 2>&1 || { echo "Missing: uv, https://docs.astral.sh/uv"; exit 1; }
 
-py() { uv run -q --no-project --python 3.12 --with numpy --with 'mlx-lm==0.32.2' python "$@"; }
+py() { uv run -q --no-project --python 3.12 --with numpy --with 'mlx==0.33.0' --with 'mlx-lm==0.32.2' python "$@"; }
 
 export TRIO_CARE=1                                                       # if the Mac gets stuck because memory is short, a test ends by itself
 
@@ -21,6 +21,8 @@ free() {   # nobody else needs the GPU, the matrix unit or the Neural Engine
 alone() { free || { echo "== a chat, OpenCode with a model, a render or another test is running; start this again when it is done =="; exit 1; }; }
 
 library() { echo "== build =="; py -c 'import engine; print(engine.build())' 2>&1 | tee "$OUT/build.txt" || { echo "== build failed =="; exit 1; }; }
+
+here() { echo "== $1 =="; py guesser.py "$1" || { echo "== the model could not be downloaded =="; exit 1; }; }      # the model and its guesser are on this Mac: no test should measure a download
 
 machine() { { sw_vers; sysctl -n machdep.cpu.brand_string hw.memsize; pmset -g batt | head -1; sysctl vm.swapusage; date; } > "$OUT/machine.txt" 2>/dev/null; caffeinate -di -w $$ 2>/dev/null & }
 

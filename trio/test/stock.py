@@ -49,7 +49,7 @@ def main():
             return (r.text for r in stream_generate(m, tok, q, max_tokens=WORDS, sampler=make_sampler(0.0), prefill_step_size=PIECE, prompt_progress_callback=lambda *a: alive()))
     else:
         import llm
-        m = llm.Model(model, store=None, say=lambda s: print(f"  [{s}]") if "mlx_lm reads" in s or "one word at a time" in s else None)
+        m = llm.Model(model, store=None, say=lambda s: print(f"  [{s}]") if "mlx_lm reads" in s or "one word at a time" in s or "no AMX" in s else None)
         tok = m.tok
 
         def answer(q):

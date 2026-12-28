@@ -30,7 +30,10 @@
 #include <vector>
 #include <math.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -40,6 +43,34 @@ enum { MUL = 0, LOOK = 1, MAP = 2, FEED = 3 };
 static const uint32_t QUARTERS = 4;                                      // the queries of an attention item can be cut into this many pieces
 
 static size_t up_to(size_t x, size_t a) { return (x + a - 1) / a * a; }
+
+// Does this chip have the matrix unit's instructions (AMX)? M1 to M5 do, the M6 is said not to, and there is nobody to ask. So one is tried: if the chip does not know
+// it, the system sends a signal. Then the GPU and the Neural Engine do everything. TRIO_AMX=0: as if there was none
+static sigjmp_buf not_known;
+static bool matrix_unit()
+{
+    static const bool there = [] {
+        const char *e = getenv("TRIO_AMX");
+        if (e && *e == '0') return false;
+#ifdef __aarch64__
+        struct sigaction mine = {}, before = {};
+        mine.sa_handler = [](int) { siglongjmp(not_known, 1); };
+        sigemptyset(&mine.sa_mask);
+        if (sigaction(SIGILL, &mine, &before)) return true;
+        volatile bool ok = false;
+        if (!sigsetjmp(not_known, 1)) {
+            __asm__ volatile("nop\nnop\nnop\n.word 0x00201220" : : : "memory");      // on
+            __asm__ volatile("nop\nnop\nnop\n.word 0x00201221" : : : "memory");      // off
+            ok = true;
+        }
+        sigaction(SIGILL, &before, nullptr);
+        return (bool)ok;
+#else
+        return true;
+#endif
+    }();
+    return there;
+}
 
 struct Span { id<MTLBuffer> b; size_t at = 0; };
 struct Buf {                                                             // rows of numbers, one after the other
@@ -749,7 +780,7 @@ struct Trio {
     // -------------------------------------------------------------------------------------------- a run
     int go(uint32_t engines)
     {
-        mask = engines & 7u; ++run; stop = failed = false; left = (int)items.size(); log.clear(); err[0] = 0; std::fill(cpu_sec, cpu_sec + 4, 0.0);
+        mask = engines & (matrix_unit() ? 7u : 5u); ++run; stop = failed = false; left = (int)items.size(); log.clear(); err[0] = 0; std::fill(cpu_sec, cpu_sec + 4, 0.0);
         if (!(mask & 3)) mask |= 1;                                     // the Neural Engine cannot do attention; without its bit the GPU only feeds and runs the row programs
         todo.assign(1, {}); phase = 0;
         for (Item &i : items) {                                          // what there is to do for the rows of this run
@@ -900,6 +931,7 @@ API int trio_keep(void *h, const TrioKeep *d, int deps, const int *dep)
 API void trio_rows(void *h, uint32_t past, uint32_t use) { ((Trio *)h)->past = past; ((Trio *)h)->use = use; }      // rows that were kept before; rows of the plan to do, 0: all
 API void trio_rank(void *h, int item, double rank) { ((Trio *)h)->items[item].rank = rank; }
 API void trio_phase(void *h, int item, int phase) { ((Trio *)h)->items[item].phase = phase; }     // -1: neither, everybody has to wait for it
+API int trio_matrix_unit(void) { return matrix_unit(); }
 API int trio_go(void *h, uint32_t engines) { @autoreleasepool { return ((Trio *)h)->go(engines); } }       // 1 GPU, 2 CPU, 4 Neural Engine; returns 0 if all went well
 API void trio_clear(void *h)                                              // a new plan; what lies at an address may be something else from now on
 {

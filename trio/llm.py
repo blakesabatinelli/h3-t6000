@@ -845,7 +845,7 @@ def memory():
                     small = self.steps.guesser if self.steps else None
                     mark = f"{fingerprint(folder)} {guesser.mark(folder)}" if small is not None else fingerprint(folder)
                     self.reader = Reader(model, store=Store(self.folder, mark, self.gb) if self.folder else None, tight=self.tight, keeps=False, also=[model] + [small] * (small is not None), small=self.steps if small is not None else None)
-                    self.say(f"Trio reads prompts for this model ({time.perf_counter() - s:.1f} s to get ready, {self.reader.engine.lib.trio_copied(self.reader.engine.h) / 1e6:.0f} MB copied)")
+                    self.say(f"Trio reads prompts for this model ({time.perf_counter() - s:.1f} s to get ready, {self.reader.engine.lib.trio_copied(self.reader.engine.h) / 1e6:.0f} MB copied)" + ("" if self.reader.engine.lib.trio_matrix_unit() else "; this chip has no AMX, so without it"))
                 except (trio.TrioError, subprocess.CalledProcessError, OSError, AttributeError) as e:                # no program for this model, or no compiler on this Mac
                     self.say(f"mlx_lm reads prompts for this model: {e}")
             return self.reader
@@ -1207,7 +1207,7 @@ def main():
     ap.add_argument("--gb", type=float, help="how large that may get; 4 GB, or a quarter of what is free on the disk if that is less")
     ap.add_argument("--mlx", action="store_true", help="mlx_lm reads the prompts, to compare")
     ap.add_argument("--plain", action="store_true", help="one word at a time, to compare")
-    ap.add_argument("--guesser", help="a folder or a name on Hugging Face: the small layer that guesses the next words. Without it, one that is on this Mac and fits")
+    ap.add_argument("--guesser", help="a folder or a name on Hugging Face: another small layer that guesses the next words than the one that belongs to the model. none: without it")
     ap.add_argument("--as-is", action="store_true", help="matrices of -1, 0 and 1 stay in MLX's format, to compare")
     a, more = ap.parse_known_args()
     if more and a.what != "serve":

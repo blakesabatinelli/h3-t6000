@@ -12,4 +12,4 @@ if [ "${1:-}" = code ]; then
   shift; export TRIO_PATH="$PATH" TRIO_VENV="${VIRTUAL_ENV:-}"               # OpenCode gets them back as they were, not uv's
   exec uv run -q --no-project --python 3.12 python "$here/opencode.py" "$@"
 fi
-exec uv run -q --no-project --python 3.12 --with numpy --with 'mlx-lm==0.32.2' python "$here/llm.py" "$@"
+exec uv run -q --no-project --python 3.12 --with numpy --with 'mlx==0.33.0' --with 'mlx-lm==0.32.2' python "$here/llm.py" "$@"

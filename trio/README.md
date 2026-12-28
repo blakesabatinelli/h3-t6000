@@ -20,7 +20,7 @@ The 27B model is [Loyal 6GB](https://huggingface.co/netprojects/Loyal-6GB-MLX). 
 
 mlx_lm as it is takes 2.3 seconds to the first word of a short answer, Trio 0.3 to 0.4. For a question about a text of 6,029 tokens, Trio's first word comes after 38 seconds. mlx_lm with its own settings ran out of memory there, six times out of six (`run_stock.sh`).
 
-**You need** a Mac with Apple silicon, Apple's command line tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv). Trio was made for the M1 Pro and measured on nothing else so far. It talks to the matrix unit and the Neural Engine in ways Apple does not document, so a macOS update can break it.
+**You need** a Mac with Apple silicon, macOS 15 or newer, Apple's command line tools (`xcode-select --install`) and [uv](https://docs.astral.sh/uv). For the 27B model also 16 GB of memory. Trio was made for the M1 Pro and measured on nothing else so far; `./run_stock.sh` compares it with mlx_lm on yours. On chips without the matrix unit's instructions, as the M6 is said to be, the GPU and the Neural Engine do its part. It talks to the matrix unit and the Neural Engine in ways Apple does not document, so a macOS update can break it.
 
 ## Language models
 
@@ -30,7 +30,7 @@ mlx_lm as it is takes 2.3 seconds to the first word of a short answer, Trio 0.3 
     ./llm ask   MODEL --text notes.txt "What did we decide?"
     ./llm bench MODEL                                  what is faster than mlx_lm alone, and is it still right?
 
-MODEL is a folder or a name on Hugging Face in MLX's format; it is downloaded the first time. Every model `mlx_lm` knows works. Trio reads the prompts of these:
+MODEL is a folder or a name on Hugging Face in MLX's format; it is downloaded the first time, 8.4 GB for Loyal 6GB. Every model `mlx_lm` knows works. Trio reads the prompts of these:
 
 | Models | Weights | Layers |
 |---|---|---|
@@ -40,7 +40,7 @@ MODEL is a folder or a name on Hugging Face in MLX's format; it is downloaded th
 
 **Reading.** What was read stays in memory for the next question and on the SSD for later, bit for bit, in up to 4 GB (`--gb`). The instructions a program begins all its talks with stay longest, so a new talk goes on right after them. A talk that waits for a tool's answer comes next. Matrices of -1, 0 and 1 are repacked when the model is loaded: five weights in a byte instead of four, and products that look sums up instead of multiplying (`five.py`). Short questions, up to some 600 tokens, are read by the GPU and the processor alone, 104 tokens a second: the three engines need two seconds to get going. `--mlx` leaves the reading to mlx_lm, `--as-is` keeps MLX's format.
 
-**Writing with guesses.** To write a word, the GPU has to read every weight of the model once, 5 GB. That alone takes some 36 ms on this Mac. But the same weights can check four words in 44 ms. The guesses come from a small layer that Qwen trained together with the model (`guesser.py`, 239 MB, `--guesser mlx-community/Qwen3.8-27B-MTP-4bit` downloads it once), or from the text itself where the answer repeats something. The model decides: a guess is used only if the model would have written it, and with random choice every word still comes out with exactly the chance the model gives it. How many words a step checks follows from how often the guesses are right. `--plain` writes one word at a time.
+**Writing with guesses.** To write a word, the GPU has to read every weight of the model once, 5 GB. That alone takes some 36 ms on this Mac. But the same weights can check four words in 44 ms. The guesses come from a small layer that Qwen trained together with the model (`guesser.py`), or from the text itself where the answer repeats something. For Loyal 6GB the layer is downloaded together with the model, another 239 MB from [mlx-community](https://huggingface.co/mlx-community/Qwen3.8-27B-MTP-4bit). Other models made from Qwen3.8 27B get it with `--guesser mlx-community/Qwen3.8-27B-MTP-4bit`; `--guesser none` goes without. The model decides: a guess is used only if the model would have written it, and with random choice every word still comes out with exactly the chance the model gives it. How many words a step checks follows from how often the guesses are right. `--plain` writes one word at a time.
 
 What makes such a step fast:
 

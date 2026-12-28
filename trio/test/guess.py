@@ -56,11 +56,14 @@ def main():
             json.dump(result, f)
 
     s = time.perf_counter()
-    model, tok = load(a.model if os.path.isdir(a.model) else str(_download(a.model)))
+    folder = a.model if os.path.isdir(a.model) else str(_download(a.model))
+    model, tok = load(folder)
     k, saved = five.shrink(model)
     say(f"  loaded in {time.perf_counter() - s:.0f} s, {mx.get_active_memory() / 1e9:.1f} GB, {k} matrices with five weights in a byte")
     s = time.perf_counter()
-    guess = guesser.load(model, a.guesser)
+    guess = guesser.load(model, a.guesser, lambda s: say(f"  {s}"), folder, old=True)
+    if guess is None:
+        return say("  no small layer fits this model")
     lm = model.language_model
     embed, head = lm.model.embed_tokens, getattr(lm, "lm_head", None) or lm.model.embed_tokens.as_linear
     say(f"  the guesser is there after {time.perf_counter() - s:.0f} s, {sum(v.nbytes for _, v in tree_flatten(guess.parameters())) / 1e6:.0f} MB")
