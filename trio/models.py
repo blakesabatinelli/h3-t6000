@@ -28,7 +28,10 @@ def packed(q, bits=(4, 8)):
     """an mlx_lm matrix, where it lies"""
     import mlx.core as mx
     if getattr(q, "three", False):                                       # -1, 0 and 1, five in a byte: five.py
-        return engine.Packed(engine.THREE, np.array(q.weight, copy=False), np.array(q.scales, copy=False), None, q.K, q.N, 128, 0, signs=np.array(q.signs) if q.block else None, block=q.block)
+        s = np.array(q.scales, copy=False)
+        if q.apart == 32:                                                # the engine wants one for every 128 inputs
+            s = np.repeat(s.reshape(-1, 1, 32), 2, axis=1).reshape(-1)
+        return engine.Packed(engine.THREE, np.array(q.weight, copy=False), s, None, q.K, q.N, 128, 0, signs=np.array(q.signs) if q.block else None, block=q.block)
     if not hasattr(q, "scales") or q.bits not in bits or "bias" in q:
         raise trio.TrioError(f"only matrices with {' or '.join(map(str, bits))} bits and without a bias are supported")
     w, s, b = np.array(q.weight, copy=False), *(np.array(x.view(mx.uint16), copy=False) for x in (q.scales, q.biases))

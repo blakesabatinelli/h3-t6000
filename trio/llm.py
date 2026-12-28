@@ -19,16 +19,52 @@ Three things are different from mlx_lm alone:
              from the text itself where the answer repeats something (code, names, quotes). A word is only used if the model would have written
              it itself. What reads the weights once for all these words is in five.py, once.py and writer.py.
 """
-import argparse, concurrent.futures, ctypes, fcntl, gc, hashlib, importlib, json, mmap, os, signal, subprocess, sys, threading, time
+import argparse, concurrent.futures, ctypes, fcntl, gc, hashlib, heapq, importlib, json, mmap, os, pathlib, re, shutil, signal, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# MLX sends its work to the GPU in parts, and between two of them the GPU waits for 40 us. These are larger ones: with the usual ones a step takes 1.2 ms longer.
+# What a part needs stays in memory until it is done; when many words are read that would be too much, so there every layer is a part (writer.one_by_one)
+os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "200")
+os.environ.setdefault("MLX_MAX_OPS_PER_BUFFER", "400")
+
+
+SHORT = os.path.join(HERE, "build", "memory.txt")                        # written when the Mac had too little memory for the model
+
+
+def largest(n=5):
+    """the programs that have the most memory, for whoever has to close some"""
+    size = {}
+    try:
+        for line in subprocess.run(["ps", "-Ao", "rss=,comm="], capture_output=True, text=True, timeout=20).stdout.splitlines():
+            kb, path = line.split(None, 1)
+            app = re.search(r"/([^/]+)\.app/", path)                     # all the helpers of a program count as one
+            name = app[1] if app else os.path.basename(path)
+            size[name] = size.get(name, 0) + int(kb) / 1e6
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return ", ".join(f"{k} {v:.1f} GB" for k, v in sorted(size.items(), key=lambda x: -x[1])[:n])
+
+
+def short_of_memory():
+    """says so, and for the next two minutes the model does not start again: OpenCode, for example, asks again after a few seconds"""
+    say = f"== This Mac has too little memory for the model right now. The largest programs: {largest()}. Close some, then ask again in two minutes. =="
+    print(say, flush=True)
+    try:
+        with open(SHORT, "w") as f:
+            f.write(say)
+    except OSError:
+        pass
+    return 75
 
 
 def watched():
     """The server in a process of its own. If it breaks, for example because the GPU got no memory, it is started again: whoever asked tries again, and
     what was read is on the SSD"""
     p, breaks, words = None, [], sys.argv
+    if os.path.exists(SHORT) and time.time() - os.path.getmtime(SHORT) < 120:
+        print(open(SHORT).read(), flush=True)
+        return 75
 
     def pass_on(n, _):
         if p and p.poll() is None:
@@ -42,6 +78,8 @@ def watched():
         rc = p.wait()
         if rc in (0, 1, 2, 128 + signal.SIGINT, 128 + signal.SIGTERM, -signal.SIGINT, -signal.SIGTERM, -signal.SIGHUP):
             return max(rc, 0)
+        if rc == 75:
+            return short_of_memory()
         breaks = [t for t in breaks if at - t < 600] + [at]
         if len(breaks) > 4:
             print(f"== the server broke five times in ten minutes (exit {rc}); that is enough ==", flush=True)
@@ -56,7 +94,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["serve"] and not os.environ.get(
 
 import numpy as np  # noqa: E402
 
-import engine, five, guesser, models, trio, writer  # noqa: E402
+import engine, few, five, guesser, models, trio, whole, writer  # noqa: E402
 
 STORE = os.path.join(HERE, "build", "kv")
 
@@ -74,7 +112,7 @@ class Claim:
     it then has to push everything else out to the SSD. So only the one who works asks for them, and a few minutes after the last answer nobody does"""
     def __init__(self, seconds=300):
         import mlx.core as mx
-        self.mx, self.seconds, self.lock, self.timer, self.works = mx, seconds, threading.Lock(), None, False
+        self.mx, self.seconds, self.lock, self.timer, self.works, self.last = mx, seconds, threading.Lock(), None, False, time.time()
         info = mx.device_info()
         self.all, self.most = info.get("memory_size", 17e9), info.get("max_recommended_working_set_size")
 
@@ -84,17 +122,18 @@ class Claim:
 
     def begin(self):
         with self.lock:
-            self.works = True
+            self.works, self.last = True, time.time()
             if self.timer:
                 self.timer.cancel()
             self.limit(self.most)
 
     def trio(self):
         """mlx_lm has nothing to do for now"""
+        self.mx.synchronize()                                            # the server's thread writes on its own stream, a chat on mlx_lm's
         try:
             self.mx.synchronize(writing().generation_stream)
         except (AttributeError, TypeError, ValueError):
-            self.mx.synchronize()
+            pass
         self.mx.clear_cache()
         self.limit(0)
 
@@ -107,9 +146,43 @@ class Claim:
                 if not self.works:
                     self.limit(0)
         with self.lock:
-            self.works, self.timer = False, threading.Timer(self.seconds, idle)
+            self.works, self.last, self.timer = False, time.time(), threading.Timer(self.seconds, idle)
             self.timer.daemon = True
             self.timer.start()
+
+
+def gentle(most=60.0):
+    """a function to call between two large pieces of work: while other programs have to wait for memory, we wait too. most: seconds, all in all"""
+    care = engine.care()
+
+    def wait():
+        nonlocal most
+        while care and most > 0:
+            s = care.trio_wait(4 << 20)
+            if s < 0.02:
+                return
+            s = min(max(10 * s, 0.1), 1.0)
+            time.sleep(s)
+            most -= s
+    return wait
+
+
+class Pages(ctypes.Structure):
+    """the system's count of what it did with memory (vm_statistics64)"""
+    _fields_ = [("now", ctypes.c_uint32 * 4), ("faults", ctypes.c_uint64 * 9), ("spare", ctypes.c_uint32 * 2), ("packed", ctypes.c_uint64 * 4), ("kinds", ctypes.c_uint32 * 4), ("inside", ctypes.c_uint64)]
+
+
+def moved():
+    """GB this Mac has brought back into memory so far: from the SSD, and from where it was compressed"""
+    try:
+        libc, v, n = ctypes.CDLL(None), Pages(), ctypes.c_uint32(ctypes.sizeof(Pages) // 4)
+        libc.mach_host_self.restype = ctypes.c_uint32
+        if libc.host_statistics64(ctypes.c_uint32(libc.mach_host_self()), 4, ctypes.byref(v), ctypes.byref(n)) == 0:
+            page = os.sysconf("SC_PAGE_SIZE") / 1e9
+            return (v.faults[2] + v.packed[2]) * page, v.packed[0] * page
+    except (OSError, AttributeError):
+        pass
+    return 0.0, 0.0
 
 
 def pressure():
@@ -129,9 +202,20 @@ def pressure():
 class Store:
     """what was read, on the SSD, a file for every piece of text. Exact: the same bits come back. A piece begins where a full one ends, and its
     name says what came before it, how long it is, what it is, and if the memory of the layers that carry one is in it, as it was at its end"""
-    def __init__(self, folder, model, gb=2.0):
-        self.folder, self.root, self.limit = folder, hashlib.blake2b(model.encode(), digest_size=16), gb * 1e9
+    WEEK, HOUR = 7 * 86400, 3600
+
+    def __init__(self, folder, model, gb=None):
+        """gb: how large it may get. None: 4 GB, or a quarter of what would be free without it if that is less"""
         os.makedirs(folder, exist_ok=True)
+        mine = 0
+        for e in os.scandir(folder):
+            if e.name.endswith(".part") and e.stat().st_mtime < time.time() - 600:                 # somebody was stopped in the middle
+                os.unlink(e.path)
+            else:
+                mine += e.stat().st_size
+        if gb is None:
+            gb = max(1.0, min(4.0, (shutil.disk_usage(folder).free + mine) / 4e9))
+        self.folder, self.root, self.limit = folder, hashlib.blake2b(model.encode(), digest_size=16), gb * 1e9
 
     def files(self):
         out = {}
@@ -170,24 +254,35 @@ class Store:
                 raise OSError("a piece of the prompt store is damaged")
             at += want
 
-    def load(self, path, rows, memory, skip=0):
+    @staticmethod
+    def used(path, worth=0):
+        """now. A piece that will be needed again counts as if it had been used so many seconds later, so it outlives others"""
+        t = time.time() + worth
+        os.utime(path, (t, t))
+
+    def load(self, path, rows, memory, skip=0, worth=0):
         """skip: so many bytes of a memory nobody wants"""
         f = os.open(path, os.O_RDONLY)
         try:
             self.move(f, os.preadv, memory + rows, skip)
         finally:
             os.close(f)
-        os.utime(path)                                                   # used just now
+        self.used(path, worth)
 
-    def save(self, tokens, a, b, piece, rows, memory):
-        """tokens a .. b of this text. Nothing happens if they are there already"""
-        t, h = np.asarray(tokens, np.int64), self.root.copy()
+    def save(self, tokens, a, b, piece, rows, memory, first=0):
+        """tokens a .. b of this text. Nothing happens if they are there already, or if there is no room. first: where its first message ends"""
+        t, h, way, worth = np.asarray(tokens, np.int64), self.root.copy(), [], self.WEEK if b <= first else 0
         for at in range(0, a, piece):
             h.update(t[at:at + piece].tobytes())
+            way.append(h.hexdigest())
         g = h.copy()
         g.update(t[a:b].tobytes())
         name = os.path.join(self.folder, f"{h.hexdigest()}-{b - a}-{g.hexdigest()}-")
-        if os.path.exists(name + "1.kv") or (not memory and os.path.exists(name + "0.kv")):
+        for there in (name + "1.kv", name + "0.kv")[:1 if memory else 2]:
+            if os.path.exists(there):
+                return self.used(there, worth)
+        old = self.ends(t[:b], piece, first) if memory and b > first else []
+        if not self.room(sum(map(len, memory + rows)), time.time() + worth, set(way), old):
             return
         part = f"{name}{os.getpid()}.part"
         f = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -199,35 +294,87 @@ class Store:
         finally:
             os.close(f)
         os.replace(part, name + ("1.kv" if memory else "0.kv"))
-        if memory and os.path.exists(name + "0.kv"):
-            os.unlink(name + "0.kv")
-        files = sorted((e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(self.folder) if e.name.endswith(".kv"))
-        total = sum(f[1] for f in files)
-        for _, size, path in files:                                      # what was not used for the longest time goes first
-            if total <= self.limit:
-                break
+        self.used(name + ("1.kv" if memory else "0.kv"), worth)
+        for there in old + [name + "0.kv"] * bool(memory):
+            if os.path.exists(there):
+                os.unlink(there)
+
+    def room(self, size, when, way, old):
+        """makes room for a new piece. The files in `old` go first, then what was not used for the longest time, but never a piece others go on from,
+        because nobody would find those without it, nor the pieces in `way`, which lead to the new one. False: only what will be needed more is left,
+        or a piece of the way is gone, or the disk is nearly full"""
+        own, after, total = {}, {}, size
+        for e in os.scandir(self.folder):
+            parts = e.name[:-3].split("-") if e.name.endswith(".kv") else ()
+            if len(parts) == 4:
+                s = e.stat()
+                own.setdefault(parts[2], []).append((0 if e.path in old else s.st_mtime, s.st_size, e.path, parts[0]))
+                after[parts[0]] = after.get(parts[0], 0) + 1
+                total += s.st_size
+        if not way <= own.keys():
+            return False
+        last, gone = [(*f, h) for h, some in own.items() if h not in way and not after.get(h) for f in some], []
+        heapq.heapify(last)
+        while total > self.limit and last and last[0][0] <= when:
+            _, n, path, before, _ = heapq.heappop(last)
+            gone.append(path)
+            total -= n
+            after[before] -= 1
+            if not after[before] and before not in way:
+                for f in own.get(before, ()):
+                    heapq.heappush(last, (*f, before))
+        if total > self.limit or shutil.disk_usage(self.folder).free < size + 2e9:
+            return False
+        for path in gone:
             os.unlink(path)
-            total -= size
+        return True
+
+    def goes_on(self, tokens, carry, first):
+        """a tool was called: as soon as it has answered, this text comes back. What leads to it stays longer than what others left behind"""
+        for path, _, b, _ in self.find(tokens, carry):
+            if b > first:
+                self.used(path, self.HOUR)
+
+    def ends(self, t, piece, first):
+        """earlier ends of this text: they are not needed any more when it has a new one. But others may begin with its first message, too"""
+        h, files, out = self.root.copy(), self.files(), []
+        for at in range(0, len(t), piece):
+            for n, own, _, path in files.get(h.hexdigest(), ()):
+                if n < piece and at + n != first and at + n < len(t):
+                    g = h.copy()
+                    g.update(t[at:at + n].tobytes())
+                    if g.hexdigest() == own:
+                        out.append(path)
+            h.update(t[at:at + piece].tobytes())
+        return out
 
 
 class Reader:
     """reads prompts for a loaded mlx_lm model"""
-    def __init__(self, model, room=4096, rows=2048, store=None, library=None, tight=False, keeps=True):
+    def __init__(self, model, room=4096, rows=2048, store=None, library=None, tight=False, keeps=True, also=(), small=None):
         """tight: memory is short. The engines get less of their own, and what the layers remember goes back to the system after mlx_lm has it.
-        keeps: after reading, the weights stay ready for a while; otherwise somebody else sees to that"""
+        keeps: after reading, the weights stay ready for a while; otherwise somebody else sees to that. also: models whose weights have to stay in memory
+        while we read, because the first word comes from them. small: writer.Steps with a small layer that guesses words: it reads along, as one more layer"""
         import mlx.core as mx
+        from mlx.utils import tree_flatten
         self.mx, self.model, self.store, self.rows, self.jobs, self.trouble, self.timer, self.tight, self.keeps = mx, model, store, rows, [], None, None, tight, keeps
-        self.hurry, self.maps = threading.Event(), []
+        self.hurry, self.maps, self.saved, self.first = threading.Event(), [], 0, 0
         self.m = models.describe(model)
+        self.small, self.last, self.heard, self.deaf = small, None, 0, 1               # last: what the model made of word number heard - 1; deaf: before this place the small layer knows nothing
+        if small:
+            a = small.guesser.layers[0].self_attn
+            self.m.shapes, self.m.carries = [*self.m.shapes, (a.num_key_value_heads, a.head_dim)], [*self.m.carries, False]
         self.carry = any(self.m.carries)                                 # some layers hand on a memory: it cannot go back, so what is known can only be continued at its end
         # tokens on the SSD in one file; the last one may be shorter if there is a memory, but not shorter than `tail`. A text longer than `far` is
         # also kept without its last words, which are often a question: the next one is about the same text
         self.piece, self.tail, self.far = 2048 if self.carry else 512, 256, 1024
+        self.near = 768                                                  # so many words are read again rather than kept once more
         self.engine = engine.Engine(self.m.programs, library=library, each=self.m.each, keep=True, eps=self.m.eps, **self.m.options)
         if tight:
             self.engine.set("pairs", 1)                                  # a third less memory for 5% of the speed
         self.writer = concurrent.futures.ThreadPoolExecutor(1)
         self.keep, self.job, self.tokens = None, None, np.zeros(0, np.int64)                  # what the layers remember, and of which words
+        self.others = [np.array(a.view(mx.uint16) if a.dtype == mx.bfloat16 else a, copy=False) for m in also for _, a in tree_flatten(m.parameters()) if a.nbytes >= 1 << 20]
         self.grow(room)
 
     def grow(self, room):
@@ -251,7 +398,8 @@ class Reader:
         one = mx.concatenate([mx.ones((1, 1, self.room, half)), mx.zeros((1, 1, self.room, m.head - half))], axis=-1)
         turned = np.array(m.rope(one, offset=0)[0, 0].astype(mx.float32))
         cos, sin = np.concatenate([turned[:, :half]] * 2, 1), np.concatenate([turned[:, half:m.turned]] * 2, 1)
-        self.job = self.engine.job(self.rows, dict(x=np.zeros((self.rows, m.chan), np.float32), cos=cos, sin=sin, weights=[dict(w, keep=k) for w, k in zip(m.weights, self.keep)]), layers=m.count, block=self.block, only_kept=True)
+        self.job = self.engine.job(self.rows, dict(x=np.zeros((self.rows, m.chan), np.float32), cos=cos, sin=sin, weights=[dict(w, keep=k) for w, k in zip(m.weights, self.keep)]), layers=m.count, block=self.block, only_kept=self.small is None)
+        self.engine.also(self.others)
 
     def close(self):
         if self.timer:
@@ -293,8 +441,8 @@ class Reader:
         def do():
             try:
                 f(*a)
-            except OSError as e:                                         # no room, for example: the answer does not depend on it
-                self.trouble = str(e)
+            except Exception as e:                                       # no room, for example: the answer does not depend on it
+                self.trouble = f"{type(e).__name__}: {e}"
         self.jobs.append(self.writer.submit(do))
 
     def wait(self):
@@ -334,10 +482,32 @@ class Reader:
             elif a < len(t):
                 for to, x in zip(kept, c.state[:2]):
                     to[:, a:len(t)] = np.array(x[0, :, a:len(t)].astype(self.mx.float16), copy=False)
+        if self.small:
+            past, a = writer.Past.of(cache), max(a, 1)
+            if past and past.pairs == len(t) - 1:
+                self.last, self.heard, self.deaf = past.last, len(t), 1
+                for to, x in zip(self.keep[-1], (past.keys, past.values)):
+                    to[:, a:len(t)] = np.array(x[0, :, a - 1:len(t) - 1].astype(self.mx.float16), copy=False)
+            else:                                                        # somebody else has read this
+                self.last, self.deaf = None, len(t) + 1
         self.tokens = t
 
-    def read(self, tokens, engines="all"):
-        """makes the layers remember these tokens, from memory, from the SSD, or by reading. Returns seconds and tokens for each"""
+    def hear(self, seen, at):
+        """the small layer reads along: place i of its memory is about word i and what the model made of the word before. seen [n][H]: words `at` .. as the model sees them"""
+        mx, n = self.mx, len(seen)
+        h = self.small.body.norm(mx.array(self.job.view("x")[:n])).astype(mx.float16)
+        before = self.last if self.last is not None and self.heard == at else mx.zeros_like(h[0])
+        k, v = self.small.memory(mx.concatenate([before[None], h[:-1]]), None, at - 1, mx.array(seen))
+        self.last, self.heard = mx.contiguous(h[-1]), at + n
+        mx.eval(k, v, self.last)
+        for to, x in zip(self.keep[-1], (k, v)):
+            to[:, at:at + n] = np.array(x[0], copy=False)
+        if self.small.listen:
+            self.small.listen(h)
+
+    def read(self, tokens, engines="all", leave=None):
+        """makes the layers remember these tokens, from memory, from the SSD, or by reading. Returns seconds and tokens for each. leave: only what does not
+        have to be read, and only if no more than so many tokens are missing then; otherwise None, and nothing has happened"""
         t = np.asarray(tokens, np.int64)
         self.wait()
         have, same = self.known(t), self.same(t)
@@ -345,42 +515,58 @@ class Reader:
         if have == len(t) and (not self.carry or have == len(self.tokens)):
             self.tokens = t
             return took
-        self.tokens = t[:same]
+        way = self.store.find(t, self.carry) if self.store else []
+        if way and way[-1][2] <= have:
+            way = []
+        if leave is not None and not 0 < len(t) - leave <= (way[-1][2] if way else have):
+            return None
+        self.tokens, self.saved, self.first = t[:same], 0, self.message(t)
         self.fits(len(t))
         if self.carry:                                                   # if somebody stops this, nothing is known
             self.tokens = t[:0]
         s = time.perf_counter()
-        way = self.store.find(t, self.carry) if self.store else []
-        if way and way[-1][2] > have:
+        if way:
             took.update(ssd=way[-1][2] - have)
             for path, a, b, memory in way:
                 last = b == way[-1][2]
                 if b > same or (last and self.carry):
                     mine = self.memory()
-                    self.store.load(path, self.parts(a, b), mine if last else [], 0 if last or not memory else sum(map(len, mine)))
+                    self.store.load(path, self.parts(a, b), mine if last else [], 0 if last or not memory else sum(map(len, mine)), Store.WEEK if b <= self.first else 0)
             have = way[-1][2]
+            self.saved, self.last, self.deaf = have, None, 1             # nobody wrote down what the model made of the last word: for one place the small layer does not know it
             took.update(ssd_s=time.perf_counter() - s)
         elif not have:
+            self.deaf = 1
             for x in self.memory():
                 np.frombuffer(x, np.uint8)[:] = 0
+        if leave is not None:
+            self.tokens = t[:have]
+            return took
         s, at, stops = time.perf_counter(), have, []
         if self.carry and self.store:                                    # where the memory is written down: it is only there right now
             far = len(t) - self.tail if len(t) - have >= self.far else len(t)
-            stops = [k for k in range((have // self.piece + 1) * self.piece, far + 1, self.piece)] + [far] * (have < far < len(t) and far % self.piece > 0)
+            ends = [self.first] * (have < self.first < len(t)) + [far] * (have < far < len(t) and far - self.first > self.near - self.tail)
+            stops = {*range((have // self.piece + 1) * self.piece, max(far, *ends, 0) + 1, self.piece), *ends}
+            # besides the ends: at the last full piece before one, and after 1, 2, 4, 8 .. pieces, for texts that are only nearly the same
+            often = {k for k in stops if k > self.first and k // self.piece & (k // self.piece - 1) == 0} | {k // self.piece * self.piece for k in ends}
+            for k in range(0, have - self.piece + 1, self.piece) if stops else ():
+                self.put(t, k, k + self.piece, False)                    # what mlx_lm wrote in the meantime: the new pieces go on from there
         while at < len(t):
-            n = min(self.rows, next((k for k in stops if k > at), len(t)) - at)
+            n = min(self.rows, min((k for k in stops if k > at), default=len(t)) - at)
             x = self.job.view("x")
             with self.mx.stream(self.mx.cpu):                            # the GPU would have to get this one matrix ready for mlx_lm, in the middle of our work
                 x[:n] = np.array(self.m.embed(self.mx.array(t[at:at + n])).astype(self.mx.float32), copy=False)
             x[n:engine.up_to(n, 64)] = 0
+            seen = x[:n].astype(np.float16) if self.small else None
             self.job.run(engines, past=at, rows=n)
+            if self.small:
+                self.hear(seen, at)
             for kept, carries in zip(self.keep, self.m.carries):
                 if carries:
                     kept[0][0] = kept[0][-(-n // self.block)]
             at += n
             if at in stops:
-                k = at // self.piece
-                self.put(t, (at - 1) // self.piece * self.piece, at, at % self.piece > 0 or at + 2 * self.piece > len(t) or k & (k - 1) == 0)
+                self.put(t, (at - 1) // self.piece * self.piece, at, at % self.piece > 0 or at in often)
         took.update(read=len(t) - have, read_s=time.perf_counter() - s)
         self.engine.rest(not self.keeps)                                 # mlx_lm goes on with the weights
         if self.keeps:
@@ -389,7 +575,23 @@ class Reader:
         return took
 
     def put(self, tokens, a, b, memory):
-        self.later(self.store.save, tokens, a, b, self.piece, self.parts(a, b), self.memory(copy=True) if memory else [])
+        self.saved = b if memory else self.saved                         # so far the SSD knows this text well enough to go on from there
+        self.later(self.store.save, tokens, a, b, self.piece, self.parts(a, b), self.memory(copy=True) if memory else [], self.first)
+
+    def message(self, t):
+        """Where the first message of a talk ends, or 0. These are the instructions: a program begins all its talks with them, and they are long. A template
+        opens every message with the same mark, at the very beginning or after the token all texts begin with"""
+        for mark in t[:2]:
+            at = np.flatnonzero(t == mark)
+            if len(at) > 1:
+                return int(at[1]) if at[1] >= self.far else 0
+        return 0
+
+    def goes_on(self, tokens):
+        """this text comes back soon"""
+        if self.store:
+            t = np.asarray(tokens, np.int64)
+            self.later(self.store.goes_on, t, self.carry, self.message(t))
 
     def save(self):
         """to the SSD: all full pieces and, with a memory, the rest"""
@@ -397,8 +599,9 @@ class Reader:
             n = len(self.tokens)
             for a in range(0, n, self.piece):
                 b = min(a + self.piece, n)
-                if b == n and self.carry and b - a >= self.tail:
-                    self.put(self.tokens, a, b, True)
+                if b == n and self.carry and b - a >= self.tail and n >= self.far:
+                    if not n - self.near <= self.saved <= n:
+                        self.put(self.tokens, a, b, True)
                 elif b - a == self.piece:
                     self.put(self.tokens, a, b, False)
 
@@ -416,6 +619,9 @@ class Reader:
             else:
                 c.state = (*(give(mx.array(a[None, :, :m])) for a in kept), n)
         mx.eval([c.state[:2] for c in out])
+        if self.small and n > 1:
+            first = min(self.deaf, n)
+            out[0].small = writer.Past(*(mx.array(a[None, :, first:n]) for a in self.keep[-1]), n - first, self.last if self.heard == n else None)
         return out
 
 
@@ -433,6 +639,11 @@ def fingerprint(folder):
                 f.seek(-4096, os.SEEK_END)
                 h.update(f.read(4096))
     return "trio 3 " + h.hexdigest()
+
+
+def words_of(folder, text):
+    from mlx_lm.utils import load_tokenizer
+    return list(load_tokenizer(pathlib.Path(folder)).encode(text))
 
 
 def taste(folder):
@@ -557,6 +768,7 @@ def sampler(temp=0.0, **k):
 
 
 PLAIN = None                                                             # mlx_lm's own generate_step
+PIECE = 512                                                              # what mlx_lm reads in one go, if Trio does not. Its own setting, 2048, is too much for a 27B model on a Mac with 16 GB
 
 
 def writing():
@@ -569,18 +781,19 @@ def writing():
 
 def memory():
     """what mlx_lm remembers, with everything else read by Trio"""
-    from mlx_lm.models.cache import LRUPromptCache, can_trim_prompt_cache, trim_prompt_cache
+    from mlx_lm.models.cache import KVCache, LRUPromptCache, can_trim_prompt_cache, trim_prompt_cache
 
     class Prompts(LRUPromptCache):
-        LEAST = 144                                                      # shorter ones are read by mlx_lm, in less time than Trio needs to get going
+        LEAST = 144                                                      # shorter ones are read by mlx_lm or writer.py, in less time than Trio's reader needs to get going
 
-        def __init__(self, load, folder=None, gb=2.0, size=8, say=print, look_up=True, reads=True, guesses=None):
+        def __init__(self, load, folder=None, gb=None, size=8, say=print, look_up=True, reads=True, guesses=None):
             """load: gives the model and its folder, as soon as there is one. look_up: matrices of -1, 0 and 1 get a faster and smaller format.
             guesses: where the small layer that guesses words comes from; False: no guesses at all"""
             super().__init__(max_size=size)
             self.load, self.folder, self.gb, self.say, self.look_up, self.reads, self.guesses = load, folder, gb, say, look_up, reads, guesses
             self.reader = self.model = self.steps = None
             self.last, self.took, self.claim, self.tight, self.most = [], {}, Claim(), False, 3e9
+            self.called = ()                                             # how a call for a tool ends, in tokens
 
         def get(self):
             """the reader for the model that is loaded now, or None if Trio cannot read it"""
@@ -591,26 +804,37 @@ def memory():
                 self.model, self.reader, self.steps = model, None, None
                 gc.collect()
                 import mlx.core as mx
+                wait = gentle()                                          # 7 GB in a few seconds are too much for a Mac with other programs open
                 if self.look_up:
                     s = time.perf_counter()
-                    n, saved = five.shrink(model)
+                    n, saved = five.shrink(model, wait)
                     if n:
                         self.say(f"{n} matrices of -1, 0 and 1 now take {saved / 1e9:.1f} GB less ({time.perf_counter() - s:.1f} s)")
-                mx.eval(model.parameters())                              # what was not read from the SSD yet
+                for part in getattr(getattr(model, "language_model", model), "layers", []):
+                    mx.eval(part.parameters())                           # what was not read from the SSD yet
+                    wait()
+                mx.eval(model.parameters())
                 mx.clear_cache()
                 # 8 GB for the system, other programs and what we work in. Of the rest, half is for texts that may go on
                 left = self.claim.all - mx.get_active_memory() - 8e9
                 self.tight, self.most = left < 4e9 if not os.environ.get("TRIO_TIGHT") else os.environ["TRIO_TIGHT"] == "1", max(5e8, min(6e9, left / 2))
                 if self.tight:
-                    mx.set_cache_limit(int(1e9))
+                    mx.set_cache_limit(int(2.5e8))
                 if self.guesses is not False and writer.Steps.possible(model):
                     try:
                         s = time.perf_counter()
-                        self.steps = writer.Steps(model, guesser.load(model, self.guesses, self.say))
+                        self.steps = writer.Steps(model, guesser.load(model, self.guesses, self.say, folder))
+                        self.steps.few = few.Few.load(guesser.taught(folder, ".words.safetensors"), self.steps.head, self.steps.usual(self.steps.guesser.norm)) if self.steps.guesser is not None else None
+                        path = os.path.join(whole.FOLDER, fingerprint(folder).split()[-1] + ".safetensors")
+                        if self.steps.fused and not os.path.exists(path):
+                            self.say("measures how large the numbers in this model get; only this once, half a minute")
+                        self.steps.measure(path, lambda: words_of(folder, whole.TEXT))
                         off = self.steps.check()
                         if not off < 0.05:
                             raise ValueError(f"the scores are {100 * off:.0f}% off")
-                        self.say(f"writing checks up to {self.steps.pace.most if self.steps.guesser is not None else 12} words in one step{'' if self.steps.guesser is not None else ' where the text repeats itself'} ({time.perf_counter() - s:.1f} s to get ready, scores {100 * off:.1f}% off)")
+                        if self.steps.fused:
+                            self.steps.warm()
+                        self.say(f"writing checks up to {self.steps.pace.most if self.steps.guesser is not None else 12} words in one step{'' if self.steps.guesser is not None else ' where the text repeats itself'} ({time.perf_counter() - s:.1f} s to get ready, scores {100 * off:.1f}% off){'; the processor helps' if self.steps.fused and self.steps.fused.share else ''}")
                     except Exception as e:                               # then as before
                         self.steps = None
                         self.say(f"writing goes one word at a time: {e}")
@@ -618,9 +842,11 @@ def memory():
                     return None
                 try:
                     s = time.perf_counter()
-                    self.reader = Reader(model, store=Store(self.folder, fingerprint(folder), self.gb) if self.folder else None, tight=self.tight, keeps=False)
+                    small = self.steps.guesser if self.steps else None
+                    mark = f"{fingerprint(folder)} {guesser.mark(folder)}" if small is not None else fingerprint(folder)
+                    self.reader = Reader(model, store=Store(self.folder, mark, self.gb) if self.folder else None, tight=self.tight, keeps=False, also=[model] + [small] * (small is not None), small=self.steps if small is not None else None)
                     self.say(f"Trio reads prompts for this model ({time.perf_counter() - s:.1f} s to get ready, {self.reader.engine.lib.trio_copied(self.reader.engine.h) / 1e6:.0f} MB copied)")
-                except trio.TrioError as e:
+                except (trio.TrioError, subprocess.CalledProcessError, OSError, AttributeError) as e:                # no program for this model, or no compiler on this Mac
                     self.say(f"mlx_lm reads prompts for this model: {e}")
             return self.reader
 
@@ -638,10 +864,15 @@ def memory():
 
         def insert_cache(self, model, tokens, cache, **k):
             """the newest text stays, however long it is"""
+            if min((c.offset for c in cache if isinstance(c, KVCache)), default=len(tokens)) < min(len(tokens), len(self.last)):
+                return self.claim.end()                                  # somebody stopped it while the question was read: it does not know all of these words
             self.max_bytes = int(max(self.most, sum(c.nbytes for c in cache)))
             super().insert_cache(model, tokens, cache, **k)
             if self.tight:
                 self.claim.mx.clear_cache()
+            c, last = tuple(self.called), tuple(tokens[-len(self.called) - 4:])
+            if c and self.reader and any(last[i:i + len(c)] == c for i in range(5)):
+                self.reader.goes_on(tokens)
             self.claim.end()
 
         def reading(self, tokens):
@@ -653,7 +884,7 @@ def memory():
                 self.claim.mlx()
 
         def fetch_nearest_cache(self, model, tokens):
-            s = time.perf_counter()
+            s, was = time.perf_counter(), moved()
             self.claim.begin()
             reader = self.get()
             cache, rest = self.nearest(model, tokens)
@@ -661,16 +892,17 @@ def memory():
                 cache, rest = (cache, tokens[-1:]) if trim_prompt_cache(cache, 1) else (None, tokens)      # some models cannot forget one word
             have, n = len(tokens) - len(rest), len(tokens) - 1
             self.last, self.took = list(tokens), dict(known=have, ssd=0, read=0, read_s=0.0, by="mlx_lm")
-            if reader and n - have >= self.LEAST:
+            if reader and n - have >= (writer.BY_STEPS + 1 if self.steps and self.steps.fused else self.LEAST):
                 reader.wait()
                 if cache is not None and have > reader.known(tokens):
                     reader.adopt(tokens[:have], cache)
                 cache, rest = None, tokens
-                try:
-                    r = self.reading(tokens[:n])
+                try:                                                     # what is known may be enough: a few words more are read faster while writing
+                    r = reader.read(tokens[:n], leave=writer.BY_STEPS) if self.steps and self.steps.fused else None
+                    r = r or self.reading(tokens[:n])
                     if r["read"] >= 512:
                         reader.save()
-                    cache, rest = reader.cache(), tokens[n:]
+                    cache, rest = reader.cache(), tokens[len(reader.tokens):]
                     if reader.tight:
                         reader.later(reader.drop)
                     self.took = dict(known=r["memory"], ssd=r["ssd"], read=r["read"], read_s=r["read_s"], by="Trio")
@@ -680,6 +912,7 @@ def memory():
                     reader.close()
                     self.took = dict(known=0, ssd=0, read=0, read_s=0.0, by="mlx_lm")
             self.took["all_s"] = time.perf_counter() - s
+            self.back = [was, moved()]
             return cache, rest
 
     return Prompts
@@ -687,14 +920,16 @@ def memory():
 
 class Model:
     """a loaded model that answers"""
-    def __init__(self, name, store=STORE, gb=2.0, ahead=True, think=False, trio_reads=True, look_up=True, guesses=None, say=lambda s: print(f"[{s}]", file=sys.stderr)):
+    def __init__(self, name, store=STORE, gb=None, ahead=True, think=False, trio_reads=True, look_up=True, guesses=None, say=lambda s: print(f"[{s}]", file=sys.stderr)):
         import mlx.core as mx
         from mlx_lm.utils import _download, load
         self.mx, self.name, self.think, self.ahead, self.count = mx, name, think, ahead, {}
         self.folder = str(name if os.path.isdir(name) else _download(name))
         self.model, self.tok = load(self.folder, lazy=True)              # matrices that get another format never lie in memory in the old one, all at once
         self.prompts = memory()(lambda: (self.model, self.folder), store or None, gb, say=say, look_up=look_up, reads=trio_reads, guesses=guesses if ahead else False)
+        self.prompts.claim.begin()                                       # or macOS moves the first layers out to the SSD again while the last ones come in
         self.prompts.get()
+        self.prompts.claim.end()
 
     def tokens(self, messages):
         try:
@@ -712,7 +947,7 @@ class Model:
         self.count.clear()
         g.generate_step = (lambda *a, **k: write(*a, steps=self.prompts.steps, before=key[:len(tokens) - len(rest)], count=self.count, **k)) if self.ahead else PLAIN
         try:
-            for r in g.stream_generate(self.model, self.tok, rest, max_tokens=words, sampler=sampler(**(choose or dict(temp=0.0))), prompt_cache=cache):
+            for r in g.stream_generate(self.model, self.tok, rest, max_tokens=words, sampler=sampler(**(choose or dict(temp=0.0))), prompt_cache=cache, prefill_step_size=PIECE):
                 first = first or time.perf_counter() - s
                 n += 1
                 key.append(r.token)
@@ -807,25 +1042,71 @@ def serve(a, more):
     def run(host, port, provider, **_):
         from mlx_lm.utils import _download
 
+        where = {}
+
         def loaded():
             path = provider.model_key[0]
-            return provider.model, str(path if os.path.isdir(path) else _download(path))
+            if path not in where:                                        # once, not for every question
+                where[path] = str(path if os.path.isdir(path) else _download(path))
+                prompts.called = getattr(provider.tokenizer, "tool_call_end_tokens", None) or ()
+            return provider.model, where[path]
 
         ahead = not a.plain and a.agents <= 1
         prompts = memory()(loaded, a.store or None, a.gb, say=lambda t: print(t, flush=True), look_up=not a.as_is, reads=not a.mlx, guesses=a.guesser if ahead else False)
+
+        def enough(e):
+            """the GPU got no memory: the same as if the Mac were stuck"""
+            if "Insufficient Memory" in str(e):
+                print(f"  {e}", flush=True)
+                os._exit(75)
+
+        ask = prompts.fetch_nearest_cache
+
+        def known(*b, **k):
+            try:
+                return ask(*b, **k)
+            except RuntimeError as e:
+                enough(e)
+                raise
+        prompts.fetch_nearest_cache = known
 
         def steps(prompt, *b, **k):
             n, words, count, first, s = len(prompt), 0, {}, None, time.perf_counter()
             before = prompts.last[:-n] if n and prompts.last[-n:] == prompt.tolist() else []
             try:
                 for x in write(prompt, *b, steps=prompts.steps, before=before, light=True, count=count, **k):
-                    first, words = first or time.perf_counter(), words + 1
+                    if first is None:
+                        first = time.perf_counter()
+                        prompts.back.append(moved())
+                    words += 1
                     yield x
+            except RuntimeError as e:
+                enough(e)
+                raise
             finally:                                                     # for the log
                 t = time.perf_counter()
                 print("  " + tell(dict(prompts.took, tokens=len(prompts.last), first_s=prompts.took.get("all_s", 0.0) + (first or t) - s, words=words, words_s=(words - 1) / max(t - (first or t), 1e-9) if words > 1 else 0.0, steps=count.get("steps"))), flush=True)
                 print(f"  {mx.get_active_memory() / 1e9:.1f} GB in use here, {mx.get_peak_memory() / 1e9:.1f} at most" + (f", {prompts.reader.engine.memory() / 1e9:.1f} for Trio" if prompts.reader else "") + "; " + pressure(), flush=True)
+                if len(prompts.back) == 3 and prompts.back[2][1]:
+                    a0, a1, a2 = prompts.back
+                    print(f"  first word {first - s:.1f} s after reading. The Mac brought back from the SSD and from compressed memory: {a1[0] - a0[0]:.1f} + {a1[1] - a0[1]:.1f} GB while reading, {a2[0] - a1[0]:.1f} + {a2[1] - a1[1]:.1f} GB before that word", flush=True)
+                if care := engine.care():
+                    v = (ctypes.c_double * 2)()
+                    care.trio_waited(v)
+                    print(f"  other programs waited for memory {100 * v[0]:.0f}% of the time, {v[1]:.1f} s at most", flush=True)
+                if prompts.reader and prompts.reader.trouble:
+                    print(f"  not kept on the SSD: {prompts.reader.trouble}", flush=True)
+                    prompts.reader.trouble = None
                 mx.reset_peak_memory()
+
+        def quiet():
+            """nobody asks any more: the memory goes back to the Mac"""
+            while time.time() - prompts.claim.last < 60 * (a.idle if not prompts.claim.works else max(a.idle, 60)):
+                time.sleep(min(10, 6 * a.idle))
+            print(f"no question for {a.idle:g} minutes: the end", flush=True)
+            os._exit(0)
+        if a.idle:
+            threading.Thread(target=quiet, daemon=True).start()
         if ahead:
             g.generate_step, s.make_sampler = steps, sampler
         s._run_http_server(host, port, Answers(provider, prompts))
@@ -835,7 +1116,7 @@ def serve(a, more):
     s.run = run
     folder = a.model if os.path.isdir(a.model) else str(importlib.import_module("mlx_lm.utils")._download(a.model))
     choose = taste(folder) if a.temp is None else dict(temp=a.temp)
-    sys.argv = ["mlx_lm.server", "--model", a.model, *[str(v) for k, x in choose.items() for v in ("--" + k.replace("_", "-"), x)], "--port", str(a.port), "--max-tokens", str(a.words), "--decode-concurrency", str(max(a.agents, 1))] + \
+    sys.argv = ["mlx_lm.server", "--model", a.model, *[str(v) for k, x in choose.items() for v in ("--" + k.replace("_", "-"), x)], "--port", str(a.port), "--max-tokens", str(a.words), "--decode-concurrency", str(max(a.agents, 1)), "--prefill-step-size", str(PIECE)] + \
                ([] if a.think else ["--chat-template-args", '{"enable_thinking": false}']) + more
     print(f"http://127.0.0.1:{a.port}/v1 is the address for programs that know OpenAI's interface. Ctrl-C ends it.", flush=True)
     s.main()
@@ -921,8 +1202,9 @@ def main():
     ap.add_argument("--think", action="store_true", help="let models that can think do so")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--agents", type=int, default=1, help="serve: how many are answered at the same time")
+    ap.add_argument("--idle", type=float, default=0, metavar="MINUTES", help="serve: ends after so many minutes without a question; 0: never")
     ap.add_argument("--store", default=STORE, help="where texts that were read are kept; empty: nowhere")
-    ap.add_argument("--gb", type=float, default=2.0, help="how large that may get")
+    ap.add_argument("--gb", type=float, help="how large that may get; 4 GB, or a quarter of what is free on the disk if that is less")
     ap.add_argument("--mlx", action="store_true", help="mlx_lm reads the prompts, to compare")
     ap.add_argument("--plain", action="store_true", help="one word at a time, to compare")
     ap.add_argument("--guesser", help="a folder or a name on Hugging Face: the small layer that guesses the next words. Without it, one that is on this Mac and fits")

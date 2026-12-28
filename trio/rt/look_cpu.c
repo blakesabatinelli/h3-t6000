@@ -7,6 +7,11 @@
 //     changes nothing in exact arithmetic, but the 16-bit scores are several times smaller and lose that much less in rounding
 //   * normalizing, turning (rotary positions) and unpacking to the matrix unit's order happen in one pass over a head
 // The engine's file is included whole because its thread pool and AMX macros are private to it; this object replaces amx_worker.o.
+#include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+#define QOS_CLASS_USER_INTERACTIVE QOS_CLASS_USER_INITIATED              // a program whose window is used comes first, also when all cores compute
 #include "amx_worker.c"
 #include "look_cpu.h"
 

@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# What could make writing faster still? Two tests, about 6 minutes. Nothing is changed or downloaded. Close the chat and OpenCode before.
+# Two questions about this Mac that decided how Trio writes, about 3 minutes. No model is loaded, nothing is changed or downloaded; it takes
+# at most 1 GB of memory. Close the chat and OpenCode before, or they share the chip.
 #
-#   1  products with half the tables, against what the models use now: made-up weights                     3 minutes
-#   2  how much work should wait in the GPU's queue: the real model, started four times                    3 minutes
+#   products    multiplying with half the tables, for 1 to 64 words at once
+#   flags       how fast the GPU and the CPU can hand something to each other in the middle of the work
 #
-#   ./run_speed.sh                      LoyalAI's 27B model for the Mac
-#   ./run_speed.sh MODEL
+#   ./run_speed.sh                      both
+#   ./run_speed.sh flags                one of them
 . "$(dirname "$0")/test/common.sh"
-MODEL=${1:-netprojects/Loyal-6GB-MLX}
-results "$(basename "$MODEL")"; alone; machine
-echo "== 1/2 half the tables =="; py test/search.py signed 2>&1 | tee "$OUT/signed.txt"
-echo "== 2/2 the queue =="; : > "$OUT/queue.txt"
-for ops in 50 200 100 400; do MLX_MAX_OPS_PER_BUFFER=$ops MLX_MAX_MB_PER_BUFFER=1000 py test/queue_.py "$MODEL" 2>&1 | calm | tee -a "$OUT/queue.txt"; done
+results speed; alone; machine
+py test/speed.py "$@" 2>&1 | tee "$OUT/speed.txt"
 echo "== done =="

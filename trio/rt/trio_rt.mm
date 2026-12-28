@@ -766,7 +766,7 @@ struct Trio {
         hold();
         start = h3_now_sec();
         std::thread g([this] { gpu_loop(); }), n([this] { ane_loop(); });
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);      // this thread computes; the other two only look after the GPU and the Neural Engine
         bool over = false; std::mutex wm; std::condition_variable wv;
         std::thread w([&] {                                              // Nothing at all for two minutes: say where it stands and give up. When memory is short, the GPU can wait long for its first command
             size_t last = 0; double t = h3_now_sec(), told = 20;
@@ -834,6 +834,17 @@ API int trio_buf(void *h, uint32_t rows, uint32_t cols, uint32_t bytes, void *me
 }
 API void *trio_ptr(void *h, int b) { return ((Trio *)h)->bufs[b].p; }
 API void trio_scratch(void *h, int b) { ((Trio *)h)->bufs[b].scratch = true; }        // what is in there only matters during a run
+API void trio_also(void *h, const void *p, size_t n)                      // weights we do not use, but whoever goes on after us does: they stay in memory with the others
+{
+    @autoreleasepool {
+        Trio *t = (Trio *)h;
+        if (!p || t->wrapped.count(p)) return;
+        const uintptr_t a = (uintptr_t)p / t->page * t->page;
+        Span s; s.at = (uintptr_t)p - a;
+        s.b = [t->dev newBufferWithBytesNoCopy:(void *)a length:up_to(s.at + n, t->page) options:MTLResourceStorageModeShared deallocator:nil];
+        if (s.b) t->wrapped[p] = s;
+    }
+}
 API void trio_weights_changed(void *h) { ((Trio *)h)->weights_ver++; }   // other weights now lie where the old ones were
 API int trio_mul(void *h, int x, uint32_t xcol, int y, uint32_t col, uint32_t K, uint32_t oc, uint32_t at, uint32_t r0, uint32_t y0, uint32_t rows, uint32_t seq, uint32_t xid, float up, int parts, const TrioPart *part, int deps, const int *dep)
 {

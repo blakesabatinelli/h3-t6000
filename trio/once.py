@@ -13,6 +13,7 @@ import mlx.nn as nn
 import five
 
 MOST = 3
+FOUR = (3, 4)                                                            # so many rows with 4 bits: multiply4
 # up to so many rows: outputs a SIMD group works on, weights a thread takes at a time, SIMD groups of a threadgroup. test/search.py measures it
 WAYS = [[2, 4, 16, 4], [3, 4, 16, 4]]
 WAYS = five.measured("once", WAYS)
@@ -87,6 +88,45 @@ def multiply(x, w, s, b, K, N, bits, group, outs, each, S):
         inputs=[x, w, s, b], grid=(-(-N // (outs * S)) * S * 32, 1, 1), threadgroup=(S * 32, 1, 1), output_shapes=[(len(x), N)], output_dtypes=[kind])[0]
 
 
+@functools.lru_cache(None)
+def program4(group):
+    """the same for four rows that lie next to each other in x [K][4]: a load brings all of them. A SIMD group has eight outputs, a thread takes eight weights"""
+    names = [("d", c, 1 / 16 ** i) for i, c in enumerate("xyzw")] + [("e", c, 1 / 16 ** i) for i, c in enumerate("xyzw")]
+    return f"""
+    const uint lane = thread_index_in_simdgroup, first = (threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup) * 8u;
+    if (first >= N) return;
+    float4 a[8];
+    #pragma unroll
+    for (uint o = 0; o < 8u; ++o) a[o] = float4(0.0f);
+    for (uint k = lane * 8u; k < K; k += 256u) {{
+        device const half4 *X = reinterpret_cast<device const half4 *>(x) + k;
+        const float4 {", ".join(f"x{i} = float4(X[{i}])" for i in range(8))}, sum = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+        #pragma unroll
+        for (uint o = 0; o < 8u; ++o) {{
+            const uint u = w[(first + o) * (K / 8u) + k / 8u], v = u >> 16u, g = (first + o) * (K / G) + k / G;
+            const float4 d = float4(float(u & 15u), float(u & 240u), float(u & 3840u), float(u & 61440u)), e = float4(float(v & 15u), float(v & 240u), float(v & 3840u), float(v & 61440u));
+            float4 c = float4(0.0f);
+            {" ".join(f"c += x{i} * ({n}.{c} * {f}f);" for i, (n, c, f) in enumerate(names))}
+            a[o] += c * float(s[g]) + sum * float(b[g]);
+        }}
+    }}
+    #pragma unroll
+    for (uint o = 0; o < 8u; ++o) {{
+        const float4 t = float4(simd_sum(a[o].x), simd_sum(a[o].y), simd_sum(a[o].z), simd_sum(a[o].w));
+        if (lane == 0u) for (uint r = 0; r < ROWS; ++r) y[r * N + first + o] = TYPE(t[r]);
+    }}
+"""
+
+
+def multiply4(x, w, s, b, K, N, group):
+    """x [3 or 4][K] times the first N outputs of a matrix with 4 bits"""
+    rows, kind = len(x), mx.float32 if s.dtype == mx.float32 else mx.float16
+    if rows < 4:
+        x = mx.concatenate([x, mx.zeros((4 - rows, K), x.dtype)])
+    return five.kernel("once_four", program4(group), ["x", "w", "s", "b"], ["y"], K=K, N=N, G=group, ROWS=rows, TYPE="float" if kind == mx.float32 else "half")(
+        inputs=[mx.contiguous(x.T), w, s, b], grid=(-(-N // 8) * 32, 1, 1), threadgroup=(32, 1, 1), output_shapes=[(rows, N)], output_dtypes=[kind])[0]
+
+
 class Once(nn.Module):
     """does what MLX's quantized layer does, for all inputs or only for the first `words` outputs"""
     def __init__(self, q, words=None):
@@ -104,6 +144,8 @@ class Once(nn.Module):
 
     def __call__(self, x):
         rows = x.size // self.K
+        if five.READY and rows in FOUR and self.bits == 4 and x.dtype in (mx.float16, mx.bfloat16):
+            return multiply4(x.reshape(rows, self.K).astype(mx.float16), *self.arrays, self.K, self.N, self.group).reshape(*x.shape[:-1], self.N).astype(mx.result_type(x, self.arrays[1]))
         if five.READY and 1 < rows <= MOST and x.dtype in (mx.float16, mx.bfloat16):
             way = next(w for w in WAYS if rows <= w[0])
             return multiply(x.reshape(rows, self.K).astype(mx.float16), *self.arrays, self.K, self.N, self.bits, self.group, *way[1:]).reshape(*x.shape[:-1], self.N).astype(mx.result_type(x, self.arrays[1]))

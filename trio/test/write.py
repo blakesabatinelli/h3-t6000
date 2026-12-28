@@ -126,7 +126,7 @@ def main():
 
         def step():
             h, s = steps.step(w, state)
-            return [h] + [x for l in s.linear for x in (l[0], l[1], *l[2])] + [x for kv in steps.keys for x in kv]
+            return [h] + s.arrays()[2:] + [x for kv in steps.keys for x in kv]
         parts[rows] = dict(model=clock(step), choose=clock(lambda: steps.head(hidden)))
         if small is not None:
             parts[rows]["small"] = clock(lambda: steps.think(hidden, w, mx.array(0)))

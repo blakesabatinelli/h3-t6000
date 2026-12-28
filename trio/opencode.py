@@ -2,6 +2,7 @@
 opencode.py - OpenCode with a model on this Mac
 
     llm code MODEL            in the folder of a project: starts the model, opens OpenCode, and stops the model when OpenCode is closed
+    llm code MODEL --always   the same, and from then on OpenCode starts the model by itself, however it is opened (opencode.js)
 
 OpenCode gets one provider more in its settings, "This Mac (Trio)". Everything else in there stays as it is, comments too, and the file as it was is
 kept once, as opencode.json.before-trio. If the settings cannot be read, nothing is changed and the lines to add are printed. Works with OpenCode 1
@@ -129,6 +130,20 @@ def settings(path, model, port, context):
     return True
 
 
+def always(folder, port, env):
+    """a plugin that starts the model when OpenCode needs it"""
+    to, uv = os.path.join(folder, "plugins", "trio.js"), shutil.which("uv", path=env["PATH"]) or shutil.which("uv")
+    about = dict(llm=os.path.join(HERE, "llm"), log=os.path.join(HERE, "build", "server.log"), port=port, path=os.path.dirname(uv) if uv else "")
+    text = open(os.path.join(HERE, "opencode.js"), encoding="utf-8").read().replace("SETTINGS", json.dumps(about, ensure_ascii=False), 1)
+    os.makedirs(os.path.dirname(to), exist_ok=True)
+    os.makedirs(os.path.dirname(about["log"]), exist_ok=True)
+    if not os.path.exists(to) or open(to, encoding="utf-8").read() != text:
+        with open(to + ".part", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(to + ".part", to)
+        print(f"from now on OpenCode starts the model by itself: {to}")
+
+
 def surroundings():
     """the environment as it was before uv added its Python: what OpenCode runs in a project has to find the project's own"""
     env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "UV", "UV_RUN_RECURSION_DEPTH", "TRIO_PATH", "TRIO_VENV")}
@@ -202,14 +217,18 @@ def main():
     ap.add_argument("--context", type=int, default=32768, help="how many tokens a talk may have before OpenCode shortens it")
     ap.add_argument("--think", action="store_true", help="the model thinks before it answers: slower, sometimes better")
     ap.add_argument("--settings", help="OpenCode's settings, if they are not where they usually are")
+    ap.add_argument("--always", action="store_true", help="from now on OpenCode starts the model by itself, however it is opened: adds one plugin next to its settings")
     ap.add_argument("--only-settings", action="store_true", help="adds the model to OpenCode's settings and ends")
     a, more = ap.parse_known_args()
     folder = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "opencode")
     path = a.settings or next((p for p in (os.path.join(folder, n) for n in ("opencode.json", "opencode.jsonc")) if os.path.exists(p)), os.path.join(folder, "opencode.json"))
+    home, env = os.path.expanduser("~/.opencode/bin"), surroundings()
     if a.only_settings:
-        return 0 if settings(path, a.model, a.port, a.context) else 1
-    home = os.path.expanduser("~/.opencode/bin")
-    env = surroundings()
+        if not settings(path, a.model, a.port, a.context):
+            return 1
+        if a.always:
+            always(os.path.dirname(path), a.port, env)
+        return 0
     program = shutil.which("opencode", path=env["PATH"]) or shutil.which("opencode", path=os.pathsep.join([home, "/opt/homebrew/bin", "/usr/local/bin"]))
     if not program:
         print("OpenCode is not on this Mac yet: https://opencode.ai")
@@ -218,6 +237,8 @@ def main():
     new = bool(version) and int(version[1]) >= 2
     if not settings(path, a.model, a.port, a.context):
         return 1
+    if a.always:
+        always(os.path.dirname(path), a.port, env)
     mine = None
     if not running(a.port):
         mine = serve(a.model, a.port, os.path.join(HERE, "build", "server.log"), ["--think"] * a.think)

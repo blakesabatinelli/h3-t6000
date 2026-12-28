@@ -52,7 +52,7 @@ def build(out=None):
     """compiles the runtime if it is missing or older than its sources; returns the library's path"""
     out = out or os.path.join(HERE, "build", "libtrio.dylib")
     rt = os.path.join(HERE, "rt")
-    parts = [(f"{rt}/trio_rt.mm", "trio_rt.o"), (f"{SRC}/ane_worker.mm", "ane_worker.o"), (f"{rt}/trio_cpu.c", "trio_cpu.o"), (f"{SRC}/amx_kernels.S", "amx_kernels.o")]
+    parts = [(f"{rt}/trio_rt.mm", "trio_rt.o"), (f"{SRC}/ane_worker.mm", "ane_worker.o"), (f"{rt}/trio_cpu.c", "trio_cpu.o"), (f"{rt}/care.c", "care.o"), (f"{SRC}/amx_kernels.S", "amx_kernels.o")]
     more = [f"{rt}/look_cpu.c", f"{rt}/look_cpu_d.h", f"{rt}/look_cpu.h", f"{rt}/trio_cpu.h", *(f"{SRC}/{n}" for n in ("amx_worker.c", "amx_worker.h", "ane_worker.h", "h3_common.h"))]
     if os.path.exists(out) and all(os.path.getmtime(p) <= os.path.getmtime(out) for p in [p for p, _ in parts] + more):
         return out
@@ -65,6 +65,25 @@ def build(out=None):
     subprocess.run(["clang++", "-dynamiclib", *[os.path.join(d, n) for _, n in parts], "-framework", "Metal", "-framework", "Foundation", "-framework", "Accelerate",
                     "-framework", "IOSurface", "-lpthread", "-o", out], check=True)
     return out
+
+
+CARE = None
+
+
+def care(seconds=15):
+    """Watches over this Mac from now on (rt/care.c): if other programs can hardly move for about so long because memory is short, this process ends with
+    exit code 75. Returns the library, or None if there is no compiler"""
+    global CARE
+    if CARE is None:
+        try:
+            CARE = L = ctypes.CDLL(os.environ.get("TRIO_LIB") or build())
+            L.trio_wait.restype, L.trio_wait.argtypes = ctypes.c_double, [ctypes.c_size_t]
+            L.trio_care.restype, L.trio_care.argtypes = None, [ctypes.c_double]
+            L.trio_waited.restype, L.trio_waited.argtypes = None, [ctypes.c_void_p]
+            L.trio_care(float(seconds))
+        except (OSError, AttributeError, subprocess.CalledProcessError):
+            CARE = False
+    return CARE or None
 
 
 # ==================================================================================================================== row programs for the GPU
@@ -743,7 +762,7 @@ class Engine:
         P, I, U, D = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_double
         for name, res, args in (("open", P, [ctypes.c_char_p, ctypes.c_char_p, I]), ("buf", I, [P, U, U, U, P]), ("ptr", P, [P, I]),
                                 ("mul", I, [P, I, U, I, U, U, U, U, U, U, U, U, U, ctypes.c_float, I, P, I, P]), ("head", I, [P, P, I, P]), ("map", I, [P, ctypes.c_char_p, U, U, U, U, U, U, I, P, I, P, P, I, P]), ("rest", None, [P, I]), ("held", D, [P]),
-                                ("go", I, [P, U]), ("phase", None, [P, I, I]), ("keep", I, [P, P, I, P]), ("rows", None, [P, U, U]), ("rank", None, [P, I, D]), ("clear", None, [P]), ("close", None, [P]), ("weights_changed", None, [P]), ("error", ctypes.c_char_p, [P]), ("log", I, [P, P, I]), ("set", None, [P, ctypes.c_char_p, D]), ("speeds", None, [P, P]), ("cpu_times", None, [P, P]), ("ane", I, [P, U, U, U, P, P, P]), ("copied", D, [P]), ("memory", D, [P]), ("scratch", None, [P, I])):
+                                ("go", I, [P, U]), ("phase", None, [P, I, I]), ("keep", I, [P, P, I, P]), ("rows", None, [P, U, U]), ("rank", None, [P, I, D]), ("clear", None, [P]), ("close", None, [P]), ("weights_changed", None, [P]), ("error", ctypes.c_char_p, [P]), ("log", I, [P, P, I]), ("set", None, [P, ctypes.c_char_p, D]), ("speeds", None, [P, P]), ("cpu_times", None, [P, P]), ("ane", I, [P, U, U, U, P, P, P]), ("copied", D, [P]), ("memory", D, [P]), ("scratch", None, [P, I]), ("also", None, [P, P, ctypes.c_size_t])):
             f = getattr(L, "trio_" + name)
             f.restype, f.argtypes = res, args
         err = ctypes.create_string_buffer(2000)
@@ -804,6 +823,11 @@ class Engine:
         """forgets the last job and the memory it was given, which may then go back to where it came from"""
         if self.h:
             self.lib.trio_clear(self.h)
+
+    def also(self, arrays):
+        """weights this engine does not use, but whoever goes on after a run does. While it runs they stay in memory like its own; until the next job"""
+        for a in arrays:
+            self.lib.trio_also(self.h, a.ctypes.data, a.nbytes)
 
     def memory(self):
         """bytes this engine has for itself: what a job works in, and the Neural Engine's places. Not the weights, not what is kept"""
@@ -1100,3 +1124,7 @@ class Job:
             seen.add((a, b))
             busy[(who, kind)] = busy.get((who, kind), 0.0) + b - a
         return total, {k: v / total for k, v in sorted(busy.items())}
+
+
+if os.environ.get("TRIO_CARE"):                                          # the tests: also while a model is loaded that we have nothing to do with
+    care()

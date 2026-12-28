@@ -6,3 +6,6 @@ __pycache__/
 *.pyc
 .DS_Store
 .venv/
+
+# lets Claude start tests here
+run_helper.sh
